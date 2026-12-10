@@ -1,7 +1,7 @@
-import { mkdir, readFile, rename, rm, watch, writeFile } from "node:fs/promises";
+import { access, mkdir, readFile, rename, rm, watch, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { setImmediate as waitForImmediate } from "node:timers/promises";
+import { setImmediate as waitForImmediate, setTimeout as waitForTimeout } from "node:timers/promises";
 import { OutputValue } from "./artifacts.js";
 import { sanitizePerfAttributes } from "./perf.js";
 import { RunExecutableInput, RunningExecutable, RunningExecutableProgress } from "./runner.js";
@@ -47,6 +47,8 @@ export interface BackgroundRunSnapshot extends Record<string, unknown> {
   resultPath: string;
   startedAt: string;
   completedAt?: string;
+  ownerPid?: number;
+  childPid?: number;
   result?: unknown;
   error?: {
     code: string;
@@ -86,6 +88,9 @@ interface BackgroundRunRecord {
   startedAt: string;
   completedAt?: string;
   status: BackgroundRunStatus;
+  ownerPid: number;
+  childPid?: number;
+  getChildPid: () => number | undefined;
   result?: unknown;
   error?: {
     code: string;
@@ -113,10 +118,13 @@ export async function adoptBackgroundRun(running: RunningExecutable | RunningBac
     resultPath,
     startedAt: running.startedAt,
     status: "running",
+    ownerPid: process.pid,
+    getChildPid: () => isRunningExecutable(running) ? running.getPid?.() : undefined,
     progress: createProgressSnapshot(),
     syncProgress: () => {},
     completion: Promise.resolve(),
   };
+  record.childPid = record.getChildPid();
   record.progress = isRunningExecutable(running) ? copyProgressSnapshot(running.progress) : createProgressSnapshot();
   record.syncProgress = () => {
     if (!isRunningExecutable(running)) {
@@ -124,8 +132,25 @@ export async function adoptBackgroundRun(running: RunningExecutable | RunningBac
     }
 
     record.progress = copyProgressSnapshot(running.progress);
+    record.childPid = record.getChildPid();
   };
   await mkdir(directory, { recursive: true });
+  if (isRunningExecutable(running) && running.getPid !== undefined) {
+    const childPidDeadline = Date.now() + 200;
+    let resultSettled = false;
+    void running.result.then(
+      () => {
+        resultSettled = true;
+      },
+      () => {
+        resultSettled = true;
+      },
+    );
+    while (record.childPid === undefined && !resultSettled && Date.now() < childPidDeadline) {
+      await waitForImmediate();
+      record.childPid = record.getChildPid();
+    }
+  }
   runs.set(operationId, record);
   await persistSnapshot(record);
   record.completion = executeBackgroundRun(record, running);
@@ -140,7 +165,11 @@ export async function getBackgroundRun(operationId: string): Promise<BackgroundR
 
   const record = runs.get(operationId);
   if (record === undefined) {
-    return readPersistedSnapshot(operationId);
+    const persisted = await readAvailablePersistedSnapshot(operationId);
+    if (persisted.status === "running") {
+      return reconcileAbandonedRun(operationId, persisted);
+    }
+    return persisted;
   }
 
   return toSnapshot(record);
@@ -154,12 +183,14 @@ export async function waitForBackgroundRun(operationId: string, options: Backgro
   const waitMs = Math.max(0, Math.min(options.requestSafeWaitMs ?? defaultWaitTimeoutMs, defaultWaitTimeoutMs));
   const record = runs.get(operationId);
   if (record === undefined) {
-    const persisted = await readPersistedSnapshot(operationId);
-    if (persisted.status === "running") {
-      return waitForPersistedSnapshot(operationId, persisted, waitMs);
+    const persisted = await readAvailablePersistedSnapshot(operationId);
+    const reconciled = persisted.status === "running"
+      ? await reconcileAbandonedRun(operationId, persisted)
+      : persisted;
+    if (reconciled.status !== "running") {
+      return reconciled;
     }
-
-    return persisted;
+    return waitForPersistedSnapshot(operationId, reconciled, waitMs);
   }
 
   if (record.status !== "running") {
@@ -182,42 +213,175 @@ async function waitForPersistedSnapshot(
   initial: BackgroundRunSnapshot,
   waitMs: number,
 ): Promise<BackgroundRunWaitResult> {
-  const signal = AbortSignal.timeout(waitMs);
+  const reconciledInitial = await reconcileAbandonedRun(operationId, initial);
+  if (reconciledInitial.status !== "running") {
+    return reconciledInitial;
+  }
+
+  const controller = new AbortController();
+  const timeoutHandle = setTimeout(() => controller.abort(), waitMs);
+  timeoutHandle.unref();
   try {
-    const changes = watch(dirname(initial.resultPath), { signal });
-    const current = await readAvailablePersistedSnapshot(operationId);
+    const changes = watch(dirname(reconciledInitial.resultPath), { signal: controller.signal });
+    const current = await reconcileAbandonedRun(
+      operationId,
+      await readAvailablePersistedSnapshot(operationId),
+    );
     if (current.status !== "running") {
       return current;
     }
-    for await (const change of changes) {
-      if (change.filename !== null && change.filename.toString() !== "result.json") {
-        continue;
+
+    const watchChanges = (async (): Promise<BackgroundRunSnapshot | undefined> => {
+      for await (const change of changes) {
+        if (change.filename !== null && change.filename.toString() !== "result.json") {
+          continue;
+        }
+        const snapshot = await reconcileAbandonedRun(
+          operationId,
+          await readAvailablePersistedSnapshot(operationId),
+        );
+        if (snapshot.error?.code === "UnknownRun") {
+          continue;
+        }
+        if (snapshot.status !== "running") {
+          return snapshot;
+        }
       }
-      const snapshot = await readAvailablePersistedSnapshot(operationId);
-      if (snapshot.error?.code === "UnknownRun") {
-        continue;
-      }
-      if (snapshot.status !== "running") {
-        return snapshot;
-      }
+      return undefined;
+    })().catch(() => undefined);
+
+    const racers: Array<Promise<BackgroundRunSnapshot | undefined>> = [watchChanges];
+    if (typeof reconciledInitial.ownerPid === "number") {
+      const ownerPid = reconciledInitial.ownerPid;
+      const periodicLiveness = (async (): Promise<BackgroundRunSnapshot | undefined> => {
+        while (!controller.signal.aborted) {
+          await waitForTimeout(100, undefined, { signal: controller.signal });
+          if (controller.signal.aborted) {
+            return undefined;
+          }
+          if (!isProcessAlive(ownerPid)) {
+            const snapshot = await reconcileAbandonedRun(
+              operationId,
+              await readAvailablePersistedSnapshot(operationId),
+            );
+            if (snapshot.status !== "running") {
+              return snapshot;
+            }
+          }
+        }
+        return undefined;
+      })().catch(() => undefined);
+      racers.push(periodicLiveness);
+    }
+
+    const terminal = await Promise.race(racers);
+    if (terminal !== undefined) {
+      return terminal.status === "running" ? toContinue(terminal) : terminal;
     }
   } catch (error) {
     if (!(error instanceof Error) || error.name !== "AbortError") {
       throw error;
     }
+  } finally {
+    clearTimeout(timeoutHandle);
+    controller.abort();
   }
-  const latest = await readAvailablePersistedSnapshot(operationId);
+  const latest = await reconcileAbandonedRun(
+    operationId,
+    await readAvailablePersistedSnapshot(operationId),
+  );
   return latest.status === "running" ? toContinue(latest) : latest;
 }
 
 async function readAvailablePersistedSnapshot(operationId: string): Promise<BackgroundRunSnapshot> {
   const deadline = Date.now() + 100;
   let snapshot = await readPersistedSnapshot(operationId);
+  if (snapshot.error?.code !== "UnknownRun") {
+    return snapshot;
+  }
+
+  const directory = join(atriumTempPath("background-runs", operationId));
+  try {
+    await access(directory);
+  } catch {
+    return snapshot;
+  }
+
   while (snapshot.error?.code === "UnknownRun" && Date.now() < deadline) {
     await waitForImmediate();
     snapshot = await readPersistedSnapshot(operationId);
   }
   return snapshot;
+}
+
+export function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if (error instanceof Error && "code" in error) {
+      const code = String((error as NodeJS.ErrnoException).code);
+      if (code === "EPERM") {
+        return true;
+      }
+      if (code === "ESRCH") {
+        return false;
+      }
+    }
+    return false;
+  }
+}
+
+export async function reconcileAbandonedRun(
+  operationId: string,
+  snapshot: BackgroundRunSnapshot,
+): Promise<BackgroundRunSnapshot> {
+  if (
+    snapshot.status !== "running"
+    || typeof snapshot.ownerPid !== "number"
+    || isProcessAlive(snapshot.ownerPid)
+  ) {
+    return snapshot;
+  }
+
+  const refreshed = await readAvailablePersistedSnapshot(operationId);
+  if (
+    refreshed.status !== "running"
+    || typeof refreshed.ownerPid !== "number"
+    || refreshed.ownerPid !== snapshot.ownerPid
+  ) {
+    return refreshed;
+  }
+
+  const childPid = typeof refreshed.childPid === "number" ? refreshed.childPid : undefined;
+  let childLiveness = "";
+  if (childPid !== undefined) {
+    childLiveness = isProcessAlive(childPid)
+      ? ` Child process ${childPid} is still alive.`
+      : ` Child process ${childPid} is no longer alive.`;
+  }
+
+  const failed: BackgroundRunSnapshot = {
+    ok: false,
+    status: "failed",
+    operationId,
+    resultPath: refreshed.resultPath,
+    startedAt: refreshed.startedAt,
+    completedAt: new Date().toISOString(),
+    ownerPid: snapshot.ownerPid,
+    ...(childPid !== undefined ? { childPid } : {}),
+    error: {
+      code: "OwnerProcessExited",
+      message: `Owner process ${snapshot.ownerPid} exited before the background run completed.${childLiveness}`,
+    },
+  };
+
+  try {
+    await persistSnapshotAtPath(refreshed.resultPath, failed);
+  } catch {
+    // Best-effort reconciliation: return the terminal snapshot even if persistence fails.
+  }
+  return failed;
 }
 
 export function withLongRunningDefault(input: RunExecutableInput): RunExecutableInput {
@@ -253,30 +417,31 @@ async function executeBackgroundRun(record: BackgroundRunRecord, running: Runnin
 
 async function persistSnapshot(record: BackgroundRunRecord): Promise<void> {
   record.syncProgress();
-  const temporaryPath = `${record.resultPath}.${randomUUID()}.tmp`;
-  const previousPath = `${record.resultPath}.previous`;
-  await writeFile(temporaryPath, `${JSON.stringify(toSnapshot(record))}\n`, "utf8");
-  await rm(previousPath, { force: true });
-  let movedPrevious = false;
-  try {
-    await rename(record.resultPath, previousPath);
-    movedPrevious = true;
-  } catch (error) {
-    if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
-      throw error;
+  await persistSnapshotAtPath(record.resultPath, toSnapshot(record));
+}
+
+async function persistSnapshotAtPath(resultPath: string, snapshot: BackgroundRunSnapshot): Promise<void> {
+  const temporaryPath = `${resultPath}.${randomUUID()}.tmp`;
+  await writeFile(temporaryPath, `${JSON.stringify(snapshot)}\n`, "utf8");
+
+  for (let attempt = 1; attempt <= 5; attempt += 1) {
+    try {
+      await rename(temporaryPath, resultPath);
+      return;
+    } catch (error) {
+      const code = error instanceof Error && "code" in error
+        ? String((error as NodeJS.ErrnoException).code)
+        : "";
+      const transient = code === "EPERM" || code === "EBUSY" || code === "EACCES";
+      if (!transient || attempt === 5) {
+        await rm(temporaryPath, { force: true });
+        throw error;
+      }
+      await waitForTimeout(attempt * 2);
     }
   }
-  try {
-    await rename(temporaryPath, record.resultPath);
-  } catch (error) {
-    if (movedPrevious) {
-      await rename(previousPath, record.resultPath);
-    }
-    throw error;
-  }
-  if (movedPrevious) {
-    await rm(previousPath, { force: true });
-  }
+
+  await rm(temporaryPath, { force: true });
 }
 
 function toHandle(record: BackgroundRunRecord): BackgroundRunHandle {
@@ -307,6 +472,8 @@ function toSnapshot(record: BackgroundRunRecord): BackgroundRunSnapshot {
     resultPath: record.resultPath,
     startedAt: record.startedAt,
     completedAt: record.completedAt,
+    ownerPid: record.ownerPid,
+    ...(record.childPid !== undefined ? { childPid: record.childPid } : {}),
     result: record.result,
     error: record.error,
   };
@@ -379,6 +546,8 @@ function normalizePersistedSnapshot(value: PersistedSnapshot): BackgroundRunSnap
     resultPath: value.resultPath,
     startedAt: value.startedAt,
     completedAt: value.completedAt,
+    ...(typeof value.ownerPid === "number" ? { ownerPid: value.ownerPid } : {}),
+    ...(typeof value.childPid === "number" ? { childPid: value.childPid } : {}),
     result: value.result,
     error: value.error,
     ...(typeof stdoutBytes === "number" ? { stdoutBytes } : {}),
