@@ -1,7 +1,7 @@
 {
   "name": "atrium",
   "description": "Atrium MCP tools and session-only long-running waiter",
-  "version": "2.16.2",
+  "version": "2.17.0",
   "agents": "com.github.copilot/agents/",
   "skills": ["skills/"],
   "mcpServers": "mcp.json"

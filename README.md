@@ -7,6 +7,7 @@ Atrium is a Copilot CLI extension that supersedes the built-in tool primitives w
 - `atrium.schema` — discover a tool's invocation shape by asking the tool itself.
 - `atrium.run` — run a named CLI or executable with structured args and JSON results.
 - `atrium.operation-wait` — wait for a durable operation by id, handed off by any Atrium tool.
+- `atrium.operation-cancel` — cancel an Atrium-owned subprocess tree for a durable operation.
 - `atrium.read` — read a UTF-8 text file with deterministic line-range clamping.
 - `atrium.find-files`, `atrium.grep`, `atrium.grep-code` — search files through first-class MCP primitives.
 
@@ -65,6 +66,7 @@ atrium mcp-schema reflux # debug MCP schema through a local MCP client
 atrium mcp-run node -- --version
 atrium mcp-run node -- -e "setTimeout(() => console.log('done'), 90000)"
 atrium mcp-operation-wait <operationId>
+atrium mcp-operation-cancel <operationId>
 atrium install-plugin   # install the Atrium agent, skill, MCP config, and extension assets
 atrium update          # pull with sd or git, install dependencies, and rebuild
 ```
@@ -105,7 +107,7 @@ plugin.
 ## Surfaces
 
 Atrium's tools are grouped into surfaces: `core` (`schema`, `run`,
-`operation-wait`), `read` (`read`), and `search` (`grep`, `grep-code`,
+`operation-wait`, `operation-cancel`), `read` (`read`), and `search` (`grep`, `grep-code`,
 `find-files`). By default every surface is enabled.
 
 Enable a subset with `atrium mcp-server --surface <names>`, a comma-separated
@@ -178,6 +180,7 @@ atrium mcp-run node -- --version
 atrium mcp-run node --stdin-file C:\temp\stdin.txt -- -e "process.stdin.pipe(process.stdout)"
 atrium mcp-run node -- -e "setTimeout(() => console.log('done'), 90000)"
 atrium mcp-operation-wait <operationId>
+atrium mcp-operation-cancel <operationId>
 ```
 
 ## Search MCP tools
@@ -257,7 +260,7 @@ MCP run results disclose the original executable and argument vector in `invocat
 
 Inline results and returned execution failures include `invocation`. An initial running handle includes it too, and the final `operation-wait` response preserves it inside `result.invocation`. Continue responses retain their existing compact shape. MCP input-validation and file-input errors retain the SDK error format. Search results and schema-discovery subprocess results do not gain this field.
 
-`atrium.run` and the search MCP tools have one execution behavior. They return the normal result when the work completes inside the fixed 10-second request-safe response budget. If the work is still running when that budget expires, Atrium returns a durable `operationId`, a `resultPath`, and a prescriptive `nextCheck` object. `nextCheck` names exactly what to call next: the `atrium.operation-wait` tool with that `operationId`. Call `atrium.operation-wait`, then repeat while it returns `status: "continue"`. Each `operation-wait` call uses the same fixed 10-second response budget. Running and continue payloads may include bounded cumulative stdout, stderr, and a progress snapshot, while the terminal completed response still preserves the final complete result. Each progress update uses a monotonic revision, so a later `operation-wait` waits for completion, a newer progress revision, or the fixed request-safe window rather than spinning on the same snapshot. Terminal waits return `status: "completed"` or `status: "failed"` with the final `result` or `error`. Agents do not control operation or wait timeouts: executable runs retain their fixed four-hour timeout, while native searches retain their fixed 59-second timeout.
+`atrium.run` and the search MCP tools have one execution behavior. They return the normal result when the work completes inside the fixed 10-second request-safe response budget. If the work is still running when that budget expires, Atrium returns a durable `operationId`, a `resultPath`, and a prescriptive `nextCheck` object. `nextCheck` names exactly what to call next: the `atrium.operation-wait` tool with that `operationId`. Call `atrium.operation-wait`, then repeat while it returns `status: "continue"`. Each `operation-wait` call uses the same fixed 10-second response budget. Running and continue payloads may include bounded cumulative stdout, stderr, and a progress snapshot, and run handoffs plus continue responses expose `childPid` when an owned subprocess exists. The terminal completed response still preserves the final complete result. Each progress update uses a monotonic revision, so a later `operation-wait` waits for completion, a newer progress revision, or the fixed request-safe window rather than spinning on the same snapshot. Terminal waits return `status: "completed"`, `"failed"`, or `"cancelled"` with the final `result` or `error`. `atrium.operation-cancel` (CLI: `atrium mcp-operation-cancel <operationId>`) terminates only Atrium-owned process trees and returns `alreadyTerminal` or an error instead of killing unverified PIDs. Agents do not control operation or wait timeouts: executable runs retain their fixed four-hour timeout, while native searches retain their fixed 59-second timeout.
 
 Do not use fixed waits in the parent to poll Atrium. After the first
 `operationId` handoff, if the `atrium-waiter` plugin agent is available,

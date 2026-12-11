@@ -833,7 +833,7 @@ function nextCheck(operationId: string): OperationNextCheck {
 }
 
 function runningMessage(): string {
-  return "Still running. Call atrium.operation-wait with this operationId. Repeat until status is completed or failed.";
+  return "Still running. Call atrium.operation-wait with this operationId. Repeat until status is completed, failed, or cancelled.";
 }
 
 function toContinue(snapshot: BackgroundRunSnapshot): BackgroundRunWaitContinue {
