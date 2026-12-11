@@ -43,6 +43,12 @@ Recoverable frame output uses the writable stream's `highWaterMark`, write callb
 
 Transport diagnostics are a stable observability contract. Atrium emits `ATRIUM_TRANSPORT_CLOSE`, `ATRIUM_TRANSPORT_ERROR`, and `ATRIUM_SERVER_CRASH` lines on stderr only because stdout is reserved for MCP JSON-RPC. The error and crash lines now carry the underlying error detail, which is the error name and message collapsed to a single line, so an operator can see why a transport failed. Each crash line also records its origin, either `uncaughtException` or `unhandledRejection`. The lines never write to stdout and do not add stack traces, arguments, or paths beyond the error's own message. An `uncaughtException` emits its diagnostic synchronously and then exits non-zero. A recoverable `unhandledRejection` is logged loudly but does not exit, so the long-lived server and its stdio transport stay alive. Transport close still emits evidence only and does not reconnect or retry.
 
+## Reliability contracts
+
+- Durable operation snapshots are replaced atomically at `result.json`, so no temporary absence is exposed between writes. Persisted snapshots include `ownerPid` and `childPid`; if the owner process exits, `operation-wait` performs terminal `OwnerProcessExited` recovery rather than leaving the handle indefinitely running.
+- Search runtime failures return structured JSON error envelopes: `InvalidRoot` identifies an invalid search root, and `SearchError` identifies a native search failure. `run` file-input failures before process spawn use `InputFileError`.
+- `atrium.run` resolves its default `cwd` from MCP client roots returned by `roots/list` and `notifications/roots/list_changed`, using `process.cwd()` only as a fallback.
+
 ## File value contract
 
 Atrium uses one compact file indirection shape anywhere it reads or returns text values:
