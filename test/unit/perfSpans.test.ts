@@ -8,6 +8,7 @@ import {
   mcpFindFilesCommand,
   mcpGrepCodeCommand,
   mcpGrepCommand,
+  mcpOperationCancelCommand,
   mcpOperationWaitCommand,
   mcpRunCommand,
 } from "../../src/commands/mcpDebug.js";
@@ -259,6 +260,7 @@ describe("CLI perf spans and search metrics", { concurrency: false }, () => {
       { status: "running" as const, expectedStatus: "continue", expectedName: "continue" },
       { status: "completed" as const, expectedStatus: "completed", expectedName: "completed" },
       { status: "failed" as const, expectedStatus: "failed", expectedName: "failed" },
+      { status: "cancelled" as const, expectedStatus: "cancelled", expectedName: "cancelled" },
     ]) {
       await withFakeOperationSnapshot(scenario.status, async (operationId) => {
         const payload = await captureJsonOutput(() => mcpOperationWaitCommand(
@@ -266,13 +268,29 @@ describe("CLI perf spans and search metrics", { concurrency: false }, () => {
           { perf: true },
           { requestSafeWaitMs: 1 },
         ));
-        assert.equal(payload.ok, scenario.status !== "failed");
+        assert.equal(payload.ok, scenario.status === "running" || scenario.status === "completed");
         assert.equal(payload.status, scenario.expectedStatus);
         assert.equal(payload.operationId, operationId);
         const perf = readPerfReport(payload);
         assertPerfReport(perf, [scenario.expectedName]);
       });
     }
+  });
+
+  it("operation-cancel reports a cancelled span on an already-cancelled persisted snapshot", async () => {
+    await withFakeOperationSnapshot("cancelled", async (operationId) => {
+      const payload = await captureJsonOutput(() => mcpOperationCancelCommand(
+        operationId,
+        { perf: true },
+      ));
+      assert.equal(payload.ok, true);
+      assert.equal(payload.status, "cancelled");
+      assert.equal(payload.alreadyTerminal, true);
+      assert.equal(payload.cancelled, false);
+      assert.equal(payload.operationId, operationId);
+      const perf = readPerfReport(payload);
+      assertPerfReport(perf, ["cancelled"]);
+    });
   });
 });
 
@@ -386,17 +404,18 @@ async function withTempFixture(): Promise<{ root: string }> {
   }
 }
 
-async function withFakeOperationSnapshot<T>(status: "running" | "completed" | "failed", callback: (operationId: string) => Promise<T>): Promise<T> {
+async function withFakeOperationSnapshot<T>(status: "running" | "completed" | "failed" | "cancelled", callback: (operationId: string) => Promise<T>): Promise<T> {
   const operationId = `fake-${status}-${Date.now().toString(36)}`;
   const resultPath = join(atriumTempPath("background-runs", operationId), "result.json");
   const snapshot = {
-    ok: status !== "failed",
+    ok: status !== "failed" && status !== "cancelled",
     status,
     operationId,
     resultPath,
     startedAt: new Date().toISOString(),
     ...(status === "completed" ? { result: { ok: true } } : {}),
     ...(status === "failed" ? { error: { code: "Boom", message: "boom" } } : {}),
+    ...(status === "cancelled" ? { error: { code: "Cancelled", message: "Operation was cancelled." } } : {}),
   };
 
   await mkdir(dirname(resultPath), { recursive: true });

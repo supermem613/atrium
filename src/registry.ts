@@ -203,6 +203,26 @@ export const commandSpecs: CommandSpec[] = [
     examples: ["mcp-operation-wait atrium-mabc1234-00000000-0000-0000-0000-000000000000", "mcp-operation-wait atrium-mabc1234-00000000-0000-0000-0000-000000000000 --perf"],
   },
   {
+    path: ["mcp-operation-cancel"],
+    summary: "Investigate a durable MCP operation cancel locally; rerun through the Atrium CLI with --perf for a CLI-only detailed trace.",
+    effect: "write",
+    input: {
+      positionals: ["operationId"],
+      flags: [
+        {
+          name: "--perf",
+          type: "boolean",
+          summary: "Emit a CLI-only detailed report for this single CLI rerun. Normal MCP responses stay token-light.",
+        },
+      ],
+    },
+    output: {
+      documented: true,
+      schema: "AtriumOperationCancelResult",
+    },
+    examples: ["mcp-operation-cancel atrium-mabc1234-00000000-0000-0000-0000-000000000000", "mcp-operation-cancel atrium-mabc1234-00000000-0000-0000-0000-000000000000 --perf"],
+  },
+  {
     path: ["mcp-read"],
     summary: "Investigate an MCP read call locally; rerun through the Atrium CLI with --perf for a CLI-only detailed trace.",
     effect: "read",

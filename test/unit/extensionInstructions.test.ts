@@ -90,18 +90,18 @@ describe("extension active-surface summary", () => {
     const summary = describeEnabledSurfaces(undefined);
     assert.equal(
       summary,
-      "surfaces: core, read, search | verbs: schema, run, operation-wait, read, grep, grep-code, find-files",
+      "surfaces: core, read, search | verbs: schema, run, operation-wait, operation-cancel, read, grep, grep-code, find-files",
     );
   });
 
   it("lists only the core verbs when only core is enabled", () => {
     const summary = describeEnabledSurfaces(["core"]);
-    assert.equal(summary, "surfaces: core | verbs: schema, run, operation-wait");
+    assert.equal(summary, "surfaces: core | verbs: schema, run, operation-wait, operation-cancel");
   });
 
   it("reflects a core plus read selection without search verbs", () => {
     const summary = describeEnabledSurfaces(["core", "read"]);
-    assert.equal(summary, "surfaces: core, read | verbs: schema, run, operation-wait, read");
+    assert.equal(summary, "surfaces: core, read | verbs: schema, run, operation-wait, operation-cancel, read");
   });
 });
 

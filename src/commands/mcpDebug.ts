@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   buildBackgroundRunPerfSpans,
+  cancelBackgroundRun,
   waitForBackgroundRun,
   withLongRunningDefault,
   type BackgroundRunWaitOptions,
@@ -154,6 +155,30 @@ export async function mcpOperationWaitCommand(
 
   const response = await withAtriumClient((client) => client.callTool({
     name: "operation-wait",
+    arguments: {
+      operationId,
+    },
+  }));
+  writeToolResponse(response, perfOperation?.finish());
+}
+
+export async function mcpOperationCancelCommand(
+  operationId: string,
+  options: McpDebugOptions = {},
+): Promise<void> {
+  const perfRecorder = createPerfRecorder(options.perf === true);
+  const perfOperation = perfRecorder?.startOperation(randomUUID());
+  if (options.perf === true) {
+    const result = await cancelBackgroundRun(operationId);
+    for (const span of buildBackgroundRunPerfSpans(result)) {
+      perfOperation?.addSpan(span.name, span.attributes);
+    }
+    writePayload(result, perfOperation?.finish());
+    return;
+  }
+
+  const response = await withAtriumClient((client) => client.callTool({
+    name: "operation-cancel",
     arguments: {
       operationId,
     },

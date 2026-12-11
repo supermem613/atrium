@@ -12,7 +12,7 @@ describe("buildMcpConfig surface derivation", () => {
   it("derives both the surface arg and a tool allowlist for a restricted selection", () => {
     const atrium = buildMcpConfig(["core", "read"]).mcpServers.atrium;
     assert.deepEqual(atrium.args, ["mcp-server", "--surface", "core,read"]);
-    assert.deepEqual(atrium.tools, ["schema", "run", "operation-wait", "read"]);
+    assert.deepEqual(atrium.tools, ["schema", "run", "operation-wait", "operation-cancel", "read"]);
     assert.equal(atrium.tools.includes("grep"), false);
   });
 
@@ -59,6 +59,6 @@ describe("mcpConfigCommand selection forwarding", () => {
     const output = await captureStdout(() => mcpConfigCommand(["core", "read"]));
     const atrium = (JSON.parse(output) as ReturnType<typeof buildMcpConfig>).mcpServers.atrium;
     assert.deepEqual(atrium.args, ["mcp-server", "--surface", "core,read"]);
-    assert.deepEqual(atrium.tools, ["schema", "run", "operation-wait", "read"]);
+    assert.deepEqual(atrium.tools, ["schema", "run", "operation-wait", "operation-cancel", "read"]);
   });
 });

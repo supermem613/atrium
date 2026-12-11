@@ -989,7 +989,10 @@ function startBackgroundRunCancelWatcher(record: BackgroundRunRecord): void {
         return;
       }
 
-      const changes = watch(directory, { signal: controller.signal });
+      // Non-persistent watch avoids pinning the event loop open when a mock
+      // background task never settles, while still firing while the server or
+      // child process is alive.
+      const changes = watch(directory, { signal: controller.signal, persistent: false });
       for await (const change of changes) {
         if (record.status !== "running") {
           break;

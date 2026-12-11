@@ -109,6 +109,15 @@ program
   });
 
 program
+  .command("mcp-operation-cancel <operationId>")
+  .description("Investigate a durable operation cancel locally; rerun with --perf for a CLI-only detailed trace")
+  .option("--perf", "Emit a CLI-only detailed report for this single CLI rerun. Normal MCP responses stay token-light")
+  .action(async (operationId: string, options: McpDebugOptions) => {
+    const { mcpOperationCancelCommand } = await import("./commands/mcpDebug.js");
+    return mcpOperationCancelCommand(operationId, options);
+  });
+
+program
   .command("mcp-read <path>")
   .description("Investigate an MCP read call locally; rerun with --perf for a CLI-only detailed trace")
   .option("--start-line <line>", "1-based line number to start the read window")
