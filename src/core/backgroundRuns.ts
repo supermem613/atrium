@@ -7,7 +7,7 @@ import { sanitizePerfAttributes } from "./perf.js";
 import { RunExecutableInput, RunningExecutable, RunningExecutableProgress } from "./runner.js";
 import { atriumTempPath } from "./tempPaths.js";
 
-type BackgroundRunStatus = "running" | "completed" | "failed";
+export type BackgroundRunStatus = "running" | "completed" | "failed" | "cancelled";
 
 export const defaultLongRunningTimeoutMs = 14_400_000;
 export const defaultRequestSafeResponseBudgetMs = 10_000;
@@ -34,10 +34,29 @@ export interface BackgroundRunHandle {
   operationId: string;
   resultPath: string;
   startedAt: string;
+  childPid?: number;
   nextCheck: OperationNextCheck;
   message: string;
   stdoutBytes?: number;
   stderrBytes?: number;
+}
+
+export interface BackgroundRunCancelResult extends Record<string, unknown> {
+  ok: boolean;
+  status: "cancelled" | "completed" | "failed";
+  cancelled: boolean;
+  operationId: string;
+  resultPath: string;
+  startedAt: string;
+  completedAt?: string;
+  alreadyTerminal?: boolean;
+  ownerPid?: number;
+  childPid?: number;
+  message?: string;
+  error?: {
+    code: string;
+    message: string;
+  };
 }
 
 export interface BackgroundRunSnapshot extends Record<string, unknown> {
@@ -74,6 +93,7 @@ export interface BackgroundRunWaitContinue extends Record<string, unknown> {
   operationId: string;
   resultPath: string;
   startedAt: string;
+  childPid?: number;
   nextWaitAfterMs: number;
   mustReissueWait: true;
   nextCheck: OperationNextCheck;
@@ -99,6 +119,11 @@ interface BackgroundRunRecord {
   progress: RunningExecutableProgress;
   syncProgress: () => void;
   completion: Promise<void>;
+  cancelOperation?: () => Promise<void>;
+  cancelPromise?: Promise<BackgroundRunCancelResult>;
+  cancelledSettled: boolean;
+  waiters: Set<(event: "wake") => void>;
+  watcherController?: AbortController;
 }
 
 const runs = new Map<string, BackgroundRunRecord>();
@@ -107,6 +132,7 @@ export interface RunningBackgroundTask {
   startedAt: string;
   progress?: Readonly<RunningExecutableProgress>;
   result: Promise<unknown>;
+  cancel?: () => Promise<void> | void;
 }
 
 export async function adoptBackgroundRun(running: RunningExecutable | RunningBackgroundTask): Promise<BackgroundRunHandle> {
@@ -123,7 +149,16 @@ export async function adoptBackgroundRun(running: RunningExecutable | RunningBac
     progress: createProgressSnapshot(),
     syncProgress: () => {},
     completion: Promise.resolve(),
+    cancelledSettled: false,
+    waiters: new Set(),
   };
+  record.cancelOperation = isRunningExecutable(running)
+    ? running.cancel
+    : running.cancel !== undefined
+      ? async () => {
+        await running.cancel?.();
+      }
+      : undefined;
   record.childPid = record.getChildPid();
   record.progress = isRunningExecutable(running) ? copyProgressSnapshot(running.progress) : createProgressSnapshot();
   record.syncProgress = () => {
@@ -153,9 +188,204 @@ export async function adoptBackgroundRun(running: RunningExecutable | RunningBac
   }
   runs.set(operationId, record);
   await persistSnapshot(record);
+  startBackgroundRunCancelWatcher(record);
   record.completion = executeBackgroundRun(record, running);
 
   return toHandle(record);
+}
+
+export async function cancelBackgroundRun(operationId: string): Promise<BackgroundRunCancelResult> {
+  if (!isSafeOperationId(operationId)) {
+    return {
+      ok: false,
+      status: "failed",
+      cancelled: false,
+      operationId,
+      resultPath: "",
+      startedAt: "",
+      error: {
+        code: "UnknownRun",
+        message: "Operation id must be a single safe path segment.",
+      },
+    };
+  }
+
+  const record = runs.get(operationId);
+  if (record !== undefined) {
+    record.syncProgress();
+
+    if (record.status === "completed" || record.status === "failed") {
+      return terminalInMemoryCancelResult(record);
+    }
+    if (record.status === "cancelled") {
+      if (record.cancelledSettled) {
+        return terminalInMemoryCancelResult(record);
+      }
+      if (record.cancelPromise !== undefined) {
+        return record.cancelPromise;
+      }
+      return terminalInMemoryCancelResult(record);
+    }
+
+    record.status = "cancelled";
+    record.syncProgress();
+    stopBackgroundRunCancelWatcher(record);
+    wakeBackgroundRunWaiters(record);
+
+    record.cancelPromise = (async (): Promise<BackgroundRunCancelResult> => {
+      try {
+        await record.cancelOperation?.();
+      } catch {
+        // Cancellation still transitions the owned run to a deterministic terminal state.
+      }
+      record.completedAt = new Date().toISOString();
+      record.error = {
+        code: "Cancelled",
+        message: "Operation was cancelled.",
+      };
+      record.syncProgress();
+      try {
+        await persistSnapshot(record);
+      } catch {
+        // Return the in-memory terminal state even if persistence is temporarily unavailable.
+      }
+      record.cancelledSettled = true;
+      wakeBackgroundRunWaiters(record);
+      return {
+        ok: true,
+        status: "cancelled",
+        cancelled: true,
+        operationId: record.operationId,
+        resultPath: record.resultPath,
+        startedAt: record.startedAt,
+        completedAt: record.completedAt,
+        ownerPid: record.ownerPid,
+        ...(record.childPid !== undefined ? { childPid: record.childPid } : {}),
+        message: "Operation cancelled.",
+      };
+    })();
+    return record.cancelPromise;
+  }
+
+  const persisted = await readAvailablePersistedSnapshot(operationId);
+  if (persisted.error?.code === "UnknownRun") {
+    return {
+      ok: false,
+      status: "failed",
+      cancelled: false,
+      operationId,
+      resultPath: persisted.resultPath,
+      startedAt: persisted.startedAt,
+      error: {
+        code: "UnknownRun",
+        message: persisted.error.message,
+      },
+    };
+  }
+
+  if (persisted.status === "completed" || persisted.status === "failed" || persisted.status === "cancelled") {
+    return terminalPersistedCancelResult(persisted);
+  }
+
+  if (typeof persisted.ownerPid !== "number") {
+    return {
+      ok: false,
+      status: "failed",
+      cancelled: false,
+      operationId,
+      resultPath: persisted.resultPath,
+      startedAt: persisted.startedAt,
+      ownerPid: undefined,
+      ...(persisted.childPid !== undefined ? { childPid: persisted.childPid } : {}),
+      error: {
+        code: "CancelNotAcknowledged",
+        message: "The owner process could not be verified.",
+      },
+    };
+  }
+
+  if (!isProcessAlive(persisted.ownerPid)) {
+    const reconciled = await reconcileAbandonedRun(operationId, persisted);
+    return {
+      ok: false,
+      status: "failed",
+      cancelled: false,
+      operationId,
+      resultPath: reconciled.resultPath,
+      startedAt: reconciled.startedAt,
+      completedAt: reconciled.completedAt,
+      ownerPid: typeof reconciled.ownerPid === "number" ? reconciled.ownerPid : persisted.ownerPid,
+      ...(typeof reconciled.childPid === "number"
+        ? { childPid: reconciled.childPid }
+        : persisted.childPid !== undefined
+          ? { childPid: persisted.childPid }
+          : {}),
+      error: reconciled.error ?? {
+        code: "OwnerProcessExited",
+        message: `Owner process ${persisted.ownerPid} exited before the background run completed.`,
+      },
+    };
+  }
+
+  await writeCancelJson(persisted);
+  const acknowledged = await waitForPersistedCancellation(persisted);
+  if (acknowledged !== undefined) {
+    if (acknowledged.status === "cancelled") {
+      return {
+        ok: true,
+        status: "cancelled",
+        cancelled: true,
+        operationId,
+        resultPath: acknowledged.resultPath,
+        startedAt: acknowledged.startedAt,
+        completedAt: acknowledged.completedAt,
+        ownerPid: acknowledged.ownerPid,
+        ...(acknowledged.childPid !== undefined ? { childPid: acknowledged.childPid } : {}),
+        message: "Operation cancelled.",
+      };
+    }
+    return terminalPersistedCancelResult(acknowledged);
+  }
+
+  const latest = await readAvailablePersistedSnapshot(operationId);
+  const latestStatus = latest.status === "cancelled"
+    ? "cancelled"
+    : latest.status === "completed"
+      ? "completed"
+      : "failed";
+  if (latest.status === "cancelled") {
+    return {
+      ok: true,
+      status: "cancelled",
+      cancelled: true,
+      operationId,
+      resultPath: latest.resultPath,
+      startedAt: latest.startedAt,
+      completedAt: latest.completedAt,
+      ownerPid: latest.ownerPid,
+      ...(latest.childPid !== undefined ? { childPid: latest.childPid } : {}),
+      message: "Operation cancelled.",
+    };
+  }
+  if (latest.status === "completed") {
+    return terminalPersistedCancelResult(latest);
+  }
+
+  return {
+    ok: false,
+    status: latestStatus,
+    cancelled: false,
+    operationId,
+    resultPath: latest.resultPath,
+    startedAt: latest.startedAt,
+    completedAt: latest.completedAt,
+    ownerPid: latest.ownerPid,
+    ...(latest.childPid !== undefined ? { childPid: latest.childPid } : {}),
+    error: {
+      code: "CancelNotAcknowledged",
+      message: "The operation cancellation was not acknowledged within 5000ms.",
+    },
+  };
 }
 
 export async function getBackgroundRun(operationId: string): Promise<BackgroundRunSnapshot> {
@@ -391,7 +621,9 @@ export function withLongRunningDefault(input: RunExecutableInput): RunExecutable
   };
 }
 
-export function buildBackgroundRunPerfSpans(snapshot: BackgroundRunSnapshot | BackgroundRunWaitContinue): Array<{ name: string; attributes: Record<string, unknown> }> {
+export function buildBackgroundRunPerfSpans(
+  snapshot: BackgroundRunSnapshot | BackgroundRunWaitContinue | BackgroundRunCancelResult,
+): Array<{ name: string; attributes: Record<string, unknown> }> {
   if (snapshot.status === "running" || snapshot.status === "continue") {
     return [{ name: "continue", attributes: sanitizePerfAttributes({ continue: { status: snapshot.status } }) }];
   }
@@ -401,17 +633,28 @@ export function buildBackgroundRunPerfSpans(snapshot: BackgroundRunSnapshot | Ba
 
 async function executeBackgroundRun(record: BackgroundRunRecord, running: RunningExecutable | RunningBackgroundTask): Promise<void> {
   try {
-    record.result = await running.result;
+    const settled = await running.result;
+    if (record.status === "cancelled") {
+      return;
+    }
+    record.result = settled;
     record.status = "completed";
   } catch (error) {
+    if (record.status === "cancelled") {
+      return;
+    }
     record.status = "failed";
     record.error = {
       code: "RunError",
       message: error instanceof Error ? error.message : String(error),
     };
   } finally {
-    record.completedAt = new Date().toISOString();
-    await persistSnapshot(record);
+    if (record.status !== "cancelled") {
+      record.completedAt = new Date().toISOString();
+      stopBackgroundRunCancelWatcher(record);
+      await persistSnapshot(record);
+    }
+    wakeBackgroundRunWaiters(record);
   }
 }
 
@@ -451,6 +694,7 @@ function toHandle(record: BackgroundRunRecord): BackgroundRunHandle {
     operationId: record.operationId,
     resultPath: record.resultPath,
     startedAt: record.startedAt,
+    ...(record.childPid !== undefined ? { childPid: record.childPid } : {}),
     nextCheck: nextCheck(record.operationId),
     message: runningMessage(),
     stdoutBytes: record.progress.stdoutBytes,
@@ -466,7 +710,7 @@ function toSnapshot(record: BackgroundRunRecord): BackgroundRunSnapshot {
     ? (record.result as { stdout?: OutputValue; stderr?: OutputValue }).stderr
     : undefined;
   const snapshot: BackgroundRunSnapshot = {
-    ok: record.status !== "failed",
+    ok: record.status === "running" || record.status === "completed",
     status: record.status,
     operationId: record.operationId,
     resultPath: record.resultPath,
@@ -540,7 +784,7 @@ function normalizePersistedSnapshot(value: PersistedSnapshot): BackgroundRunSnap
       ? undefined
       : Buffer.byteLength(value.progress.stderr ?? "", "utf8");
   const snapshot: BackgroundRunSnapshot = {
-    ok: value.ok ?? value.status !== "failed",
+    ok: value.ok ?? (value.status === "running" || value.status === "completed"),
     status: value.status,
     operationId,
     resultPath: value.resultPath,
@@ -572,7 +816,7 @@ function isPersistedSnapshotLike(value: PersistedSnapshot): value is PersistedSn
 } {
   return typeof value === "object"
     && value !== null
-    && (value.status === "running" || value.status === "completed" || value.status === "failed")
+    && (value.status === "running" || value.status === "completed" || value.status === "failed" || value.status === "cancelled")
     && (typeof value.operationId === "string" || typeof value.runId === "string")
     && typeof value.resultPath === "string"
     && typeof value.startedAt === "string";
@@ -599,6 +843,7 @@ function toContinue(snapshot: BackgroundRunSnapshot): BackgroundRunWaitContinue 
     operationId: snapshot.operationId,
     resultPath: snapshot.resultPath,
     startedAt: snapshot.startedAt,
+    ...(snapshot.childPid !== undefined ? { childPid: snapshot.childPid } : {}),
     nextWaitAfterMs: 0,
     mustReissueWait: true,
     nextCheck: nextCheck(snapshot.operationId),
@@ -612,11 +857,18 @@ async function waitForNextBackgroundEvent(record: BackgroundRunRecord, timeoutMs
   let timeoutHandle: NodeJS.Timeout | undefined;
   const deadlinePromise = new Promise<"timeout">((resolve) => {
     timeoutHandle = setTimeout(() => resolve("timeout"), timeoutMs);
+    timeoutHandle.unref();
+  });
+  let resolveWake: ((event: "wake") => void) | undefined;
+  const wakePromise = new Promise<"wake">((resolve) => {
+    resolveWake = resolve;
+    record.waiters.add(resolve);
   });
 
   try {
     const event = await Promise.race([
       record.completion.then(() => "completion" as const),
+      wakePromise,
       deadlinePromise,
     ]);
 
@@ -625,6 +877,9 @@ async function waitForNextBackgroundEvent(record: BackgroundRunRecord, timeoutMs
       return;
     }
   } finally {
+    if (resolveWake !== undefined) {
+      record.waiters.delete(resolveWake);
+    }
     if (timeoutHandle !== undefined) {
       clearTimeout(timeoutHandle);
     }
@@ -643,6 +898,212 @@ function unknownRun(operationId: string, resultPath: string, cause: string): Bac
       message: `No background run found for operationId=${operationId}: ${cause}`,
     },
   };
+}
+
+function wakeBackgroundRunWaiters(record: BackgroundRunRecord): void {
+  for (const resolve of record.waiters) {
+    resolve("wake");
+  }
+  record.waiters.clear();
+}
+
+function terminalInMemoryCancelResult(record: BackgroundRunRecord): BackgroundRunCancelResult {
+  const terminalStatus: "cancelled" | "completed" | "failed" =
+    record.status === "completed" || record.status === "failed" || record.status === "cancelled"
+      ? record.status
+      : "failed";
+  const message = terminalStatus === "cancelled"
+    ? "Operation already cancelled."
+    : terminalStatus === "completed"
+      ? "Operation already completed."
+      : "Operation already failed.";
+  return {
+    ok: true,
+    status: terminalStatus,
+    cancelled: false,
+    alreadyTerminal: true,
+    operationId: record.operationId,
+    resultPath: record.resultPath,
+    startedAt: record.startedAt,
+    ...(record.completedAt !== undefined ? { completedAt: record.completedAt } : {}),
+    ownerPid: record.ownerPid,
+    ...(record.childPid !== undefined ? { childPid: record.childPid } : {}),
+    message,
+    ...(record.error !== undefined ? { error: record.error } : {}),
+  };
+}
+
+function terminalPersistedCancelResult(snapshot: BackgroundRunSnapshot): BackgroundRunCancelResult {
+  const terminalStatus: "cancelled" | "completed" | "failed" =
+    snapshot.status === "completed" || snapshot.status === "failed" || snapshot.status === "cancelled"
+      ? snapshot.status
+      : "failed";
+  const message = terminalStatus === "cancelled"
+    ? "Operation already cancelled."
+    : terminalStatus === "completed"
+      ? "Operation already completed."
+      : "Operation already failed.";
+  return {
+    ok: true,
+    status: terminalStatus,
+    cancelled: false,
+    alreadyTerminal: true,
+    operationId: snapshot.operationId,
+    resultPath: snapshot.resultPath,
+    startedAt: snapshot.startedAt,
+    ...(snapshot.completedAt !== undefined ? { completedAt: snapshot.completedAt } : {}),
+    ...(typeof snapshot.ownerPid === "number" ? { ownerPid: snapshot.ownerPid } : {}),
+    ...(typeof snapshot.childPid === "number" ? { childPid: snapshot.childPid } : {}),
+    message,
+    ...(snapshot.error !== undefined ? { error: snapshot.error } : {}),
+  };
+}
+
+function stopBackgroundRunCancelWatcher(record: BackgroundRunRecord): void {
+  if (record.watcherController !== undefined) {
+    record.watcherController.abort();
+    record.watcherController = undefined;
+  }
+}
+
+function startBackgroundRunCancelWatcher(record: BackgroundRunRecord): void {
+  const controller = new AbortController();
+  record.watcherController = controller;
+  const directory = dirname(record.resultPath);
+  const cancelPath = join(directory, "cancel.json");
+
+  void (async (): Promise<void> => {
+    try {
+      try {
+        await access(cancelPath);
+        if (record.status === "running") {
+          await cancelBackgroundRun(record.operationId);
+        }
+      } catch (error) {
+        if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
+          throw error;
+        }
+      }
+      if (record.status !== "running") {
+        stopBackgroundRunCancelWatcher(record);
+        return;
+      }
+
+      const changes = watch(directory, { signal: controller.signal });
+      for await (const change of changes) {
+        if (record.status !== "running") {
+          break;
+        }
+        const filename = change.filename === null
+          ? null
+          : change.filename.toString();
+        if (filename !== null && filename !== "cancel.json") {
+          continue;
+        }
+        try {
+          await access(cancelPath);
+        } catch (error) {
+          if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+            continue;
+          }
+          throw error;
+        }
+        await cancelBackgroundRun(record.operationId);
+      }
+    } catch (error) {
+      if (!(error instanceof Error) || error.name !== "AbortError") {
+        // Cancellation watcher failures must not alter the running snapshot.
+      }
+    } finally {
+      if (record.watcherController === controller) {
+        record.watcherController = undefined;
+      }
+    }
+  })();
+}
+
+async function writeCancelJson(snapshot: BackgroundRunSnapshot): Promise<void> {
+  const directory = dirname(snapshot.resultPath);
+  await mkdir(directory, { recursive: true });
+  const cancelPath = join(directory, "cancel.json");
+  const temporaryPath = `${cancelPath}.${randomUUID()}.tmp`;
+  const request: Record<string, unknown> = {
+    operationId: snapshot.operationId,
+    ownerPid: snapshot.ownerPid,
+    requestedAt: new Date().toISOString(),
+    ...(snapshot.childPid !== undefined ? { childPid: snapshot.childPid } : {}),
+  };
+  await writeFile(temporaryPath, `${JSON.stringify(request)}\n`, "utf8");
+  try {
+    await rename(temporaryPath, cancelPath);
+  } catch (error) {
+    const code = error instanceof Error && "code" in error
+      ? String((error as NodeJS.ErrnoException).code)
+      : "";
+    if (code === "EEXIST" || code === "EISDIR" || code === "EPERM" || code === "EBUSY") {
+      await rm(cancelPath, { force: true });
+      await rename(temporaryPath, cancelPath);
+      return;
+    }
+    await rm(temporaryPath, { force: true });
+    throw error;
+  }
+}
+
+async function waitForPersistedCancellation(
+  snapshot: BackgroundRunSnapshot,
+): Promise<BackgroundRunSnapshot | undefined> {
+  const controller = new AbortController();
+  let timeoutHandle: NodeJS.Timeout | undefined;
+  const timeoutPromise = new Promise<"timeout">((resolve) => {
+    timeoutHandle = setTimeout(() => resolve("timeout"), 5000);
+    timeoutHandle.unref();
+  });
+
+  try {
+    const changes = watch(dirname(snapshot.resultPath), { signal: controller.signal });
+
+    const initial = await readAvailablePersistedSnapshot(snapshot.operationId);
+    if (initial.status === "cancelled" || initial.status === "completed" || initial.status === "failed") {
+      clearTimeout(timeoutHandle);
+      return initial;
+    }
+
+    const watchPromise = (async (): Promise<BackgroundRunSnapshot | undefined> => {
+      for await (const change of changes) {
+        const filename = change.filename === null
+          ? null
+          : change.filename.toString();
+        if (filename !== null && filename !== "result.json") {
+          continue;
+        }
+        const latest = await readAvailablePersistedSnapshot(snapshot.operationId);
+        if (latest.status === "cancelled" || latest.status === "completed" || latest.status === "failed") {
+          return latest;
+        }
+      }
+      return undefined;
+    })();
+
+    const winner = await Promise.race([
+      watchPromise,
+      timeoutPromise,
+    ]);
+    if (winner === "timeout") {
+      return undefined;
+    }
+    return winner;
+  } catch (error) {
+    if (error instanceof Error && error.name === "AbortError") {
+      return undefined;
+    }
+    throw error;
+  } finally {
+    if (timeoutHandle !== undefined) {
+      clearTimeout(timeoutHandle);
+    }
+    controller.abort();
+  }
 }
 
 function isRunningExecutable(running: RunningExecutable | RunningBackgroundTask): running is RunningExecutable {
