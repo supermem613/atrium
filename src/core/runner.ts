@@ -36,6 +36,7 @@ export interface RunningExecutable {
   progress: Readonly<RunningExecutableProgress>;
   result: Promise<RunExecutableResult>;
   getPid?: () => number | undefined;
+  cancel?: () => Promise<void>;
 }
 
 export interface StartExecutableRunOptions {
@@ -62,6 +63,7 @@ export interface RunExecutableMetrics {
   exitCode: number | null;
   signal: string | null;
   timedOut: boolean;
+  cancelled?: boolean;
   stdoutBytes: number;
   stderrBytes: number;
   stdinBytes: number;
@@ -94,6 +96,7 @@ interface SpawnAttempt {
   exitCode: number | null;
   signal: NodeJS.Signals | null;
   timedOut: boolean;
+  cancelled?: boolean;
   childPid?: number;
   spawnError?: NodeJS.ErrnoException;
   stdinError?: NodeJS.ErrnoException;
@@ -123,6 +126,50 @@ export async function startExecutableRun(input: RunExecutableInput, options: Sta
   const startedAtIso = new Date(startedAt).toISOString();
   const progress = createProgressTracker();
   let childPid: number | undefined;
+  const abortController = new AbortController();
+  let cancellationRequested = false;
+  let terminateOwnedProcess: (() => Promise<void>) | undefined;
+  let cancelPromise: Promise<void> | undefined;
+  let resolvePendingCancel: (() => void) | undefined;
+  let permitAcquired = false;
+  const resolvePendingCancellation = (): void => {
+    if (resolvePendingCancel !== undefined) {
+      const resolve = resolvePendingCancel;
+      resolvePendingCancel = undefined;
+      resolve();
+    }
+  };
+  const cancelledResult = (attempt: SpawnAttempt, executionQueue?: ExecutionQueueMetrics): RunExecutableResult => ({
+    ok: false,
+    tool: input.tool,
+    timingMs: Date.now() - startedAt,
+    metrics: buildRunMetrics(input, args, stdin, attempt, Date.now() - startedAt, executionQueue, true),
+    error: {
+      code: "Cancelled",
+      message: "Operation was cancelled.",
+    },
+  });
+  const cancel = (): Promise<void> => {
+    if (cancelPromise !== undefined) {
+      return cancelPromise;
+    }
+    cancellationRequested = true;
+    abortController.abort();
+    if (terminateOwnedProcess === undefined) {
+      if (permitAcquired) {
+        cancelPromise = new Promise<void>((resolve) => {
+          resolvePendingCancel = resolve;
+        });
+      } else {
+        cancelPromise = Promise.resolve();
+      }
+    } else {
+      cancelPromise = (async (): Promise<void> => {
+        await terminateOwnedProcess?.();
+      })();
+    }
+    return cancelPromise;
+  };
   if (input.tool.trim().length === 0) {
     return {
       startedAt: startedAtIso,
@@ -130,6 +177,7 @@ export async function startExecutableRun(input: RunExecutableInput, options: Sta
         return progress.snapshot;
       },
       getPid: () => childPid,
+      cancel,
       result: Promise.resolve(failedBeforeSpawn(input, args, stdin, startedAt, "InvalidTool", "Tool name is required.")),
     };
   }
@@ -141,6 +189,7 @@ export async function startExecutableRun(input: RunExecutableInput, options: Sta
         return progress.snapshot;
       },
       getPid: () => childPid,
+      cancel,
       result: Promise.resolve(failedBeforeSpawn(
         input,
         args,
@@ -154,21 +203,76 @@ export async function startExecutableRun(input: RunExecutableInput, options: Sta
 
   const timeoutMs = options.timeoutMs ?? input.timeoutMs ?? defaultTimeoutMs;
   const result = (async (): Promise<RunExecutableResult> => {
-    const permit = await acquireExecutionPermit(options.executionQueue);
+    let permit: { metrics: ExecutionQueueMetrics; release(): void } | undefined;
     try {
+      permit = await acquireExecutionPermit(options.executionQueue, abortController.signal);
+      permitAcquired = permit !== undefined;
+      if (cancellationRequested || abortController.signal.aborted) {
+        resolvePendingCancellation();
+        return cancelledResult({
+          tool: input.tool,
+          stdout: Buffer.alloc(0),
+          stderr: Buffer.alloc(0),
+          exitCode: null,
+          signal: null,
+          timedOut: false,
+          cancelled: true,
+        }, permit?.metrics);
+      }
       const cachedResolvedTool = getCachedResolvedTool(input.tool);
       const onSpawn = (pid: number | undefined): void => {
         childPid = pid;
       };
-      let attempt = await spawnOnce(input, cachedResolvedTool ?? input.tool, args, stdin, timeoutMs, progress, onSpawn);
+      const onCancelRegistered = (cancelProcess: () => Promise<void>): void => {
+        terminateOwnedProcess = cancelProcess;
+        if (cancellationRequested) {
+          const termination = cancelProcess();
+          if (resolvePendingCancel !== undefined) {
+            const resolve = resolvePendingCancel;
+            resolvePendingCancel = undefined;
+            void termination.then(resolve, resolve);
+          }
+        }
+      };
+      let attempt = await spawnOnce(
+        input,
+        cachedResolvedTool ?? input.tool,
+        args,
+        stdin,
+        timeoutMs,
+        progress,
+        onSpawn,
+        abortController.signal,
+        onCancelRegistered,
+      );
       childPid = attempt.childPid;
+
+      if (attempt.cancelled || cancellationRequested || abortController.signal.aborted) {
+        resolvePendingCancellation();
+        return cancelledResult(attempt, permit?.metrics);
+      }
 
       if (attempt.spawnError !== undefined && cachedResolvedTool === undefined && shouldResolveAfterFailure(input.tool, attempt.spawnError)) {
         const resolved = await resolveTool(input.tool);
         if (resolved !== input.tool) {
-          attempt = await spawnOnce(input, resolved, args, stdin, timeoutMs, progress, onSpawn);
+          attempt = await spawnOnce(
+            input,
+            resolved,
+            args,
+            stdin,
+            timeoutMs,
+            progress,
+            onSpawn,
+            abortController.signal,
+            onCancelRegistered,
+          );
           childPid = attempt.childPid;
         }
+      }
+
+      if (attempt.cancelled || cancellationRequested || abortController.signal.aborted) {
+        resolvePendingCancellation();
+        return cancelledResult(attempt, permit?.metrics);
       }
 
       if (attempt.spawnError !== undefined) {
@@ -198,6 +302,24 @@ export async function startExecutableRun(input: RunExecutableInput, options: Sta
         ...output,
         error,
       };
+    } catch (error) {
+      if (
+        cancellationRequested
+        || abortController.signal.aborted
+        || (error instanceof Error && error.name === "AbortError")
+      ) {
+        resolvePendingCancellation();
+        return cancelledResult({
+          tool: input.tool,
+          stdout: Buffer.alloc(0),
+          stderr: Buffer.alloc(0),
+          exitCode: null,
+          signal: null,
+          timedOut: false,
+          cancelled: true,
+        }, permit?.metrics);
+      }
+      throw error;
     } finally {
       permit?.release();
     }
@@ -209,16 +331,20 @@ export async function startExecutableRun(input: RunExecutableInput, options: Sta
       return progress.snapshot;
     },
     getPid: () => childPid,
+    cancel,
     result,
   };
 }
 
-async function acquireExecutionPermit(executionQueue: ExecutionQueue | false | undefined): Promise<{ metrics: ExecutionQueueMetrics; release(): void } | undefined> {
+async function acquireExecutionPermit(
+  executionQueue: ExecutionQueue | false | undefined,
+  signal: AbortSignal,
+): Promise<{ metrics: ExecutionQueueMetrics; release(): void } | undefined> {
   if (executionQueue === false) {
     return undefined;
   }
 
-  return (executionQueue ?? defaultExecutionQueue).acquire();
+  return (executionQueue ?? defaultExecutionQueue).acquire(signal);
 }
 
 async function spawnOnce(
@@ -229,16 +355,30 @@ async function spawnOnce(
   timeoutMs: number,
   progress?: RunningExecutableProgressTracker,
   onSpawn?: (pid: number | undefined) => void,
+  abortSignal?: AbortSignal,
+  onCancel?: (cancel: () => Promise<void>) => void,
 ): Promise<SpawnAttempt> {
   const stdoutChunks: Buffer[] = [];
   const stderrChunks: Buffer[] = [];
   const prepared = await prepareSpawn(tool, withPythonUtf8Mode(tool, args));
+  if (abortSignal?.aborted === true) {
+    return {
+      tool: prepared.displayTool,
+      stdout: Buffer.alloc(0),
+      stderr: Buffer.alloc(0),
+      exitCode: null,
+      signal: null,
+      timedOut: false,
+      cancelled: true,
+    };
+  }
   let child: ChildProcessWithoutNullStreams;
   try {
     child = spawn(prepared.command, prepared.args, {
       cwd: input.cwd,
       windowsHide: true,
       windowsVerbatimArguments: prepared.windowsVerbatimArguments,
+      detached: process.platform !== "win32",
     });
     onSpawn?.(typeof child.pid === "number" ? child.pid : undefined);
   } catch (error) {
@@ -254,12 +394,22 @@ async function spawnOnce(
   }
 
   const childPid = typeof child.pid === "number" ? child.pid : undefined;
+  let hasClosed = false;
+  child.once("close", () => {
+    hasClosed = true;
+  });
+  child.once("error", () => {
+    hasClosed = true;
+  });
+  if (childPid !== undefined) {
+    onCancel?.(() => terminateOwnedProcessTree(child, childPid, () => hasClosed));
+  }
   let timedOut = false;
   let spawnError: NodeJS.ErrnoException | undefined;
   let stdinError: NodeJS.ErrnoException | undefined;
   const timeout = setTimeout(() => {
     timedOut = true;
-    child.kill();
+    void terminateOwnedProcessTree(child, childPid, () => hasClosed);
   }, timeoutMs);
 
   child.once("error", (error) => {
@@ -312,6 +462,104 @@ async function spawnOnce(
     spawnError,
     stdinError,
   };
+}
+
+async function terminateOwnedProcessTree(
+  child: ChildProcessWithoutNullStreams,
+  childPid: number | undefined,
+  isClosed: () => boolean,
+): Promise<void> {
+  if (childPid === undefined || isClosed()) {
+    return;
+  }
+
+  if (process.platform === "win32") {
+    try {
+      const killer = spawn("taskkill.exe", ["/PID", String(childPid), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+      });
+      killer.once("error", () => {
+        if (!isClosed()) {
+          try {
+            child.kill();
+          } catch {
+            // The child may have exited between the liveness check and fallback.
+          }
+        }
+      });
+    } catch {
+      if (!isClosed()) {
+        try {
+          child.kill();
+        } catch {
+          // The child may have exited between the liveness check and fallback.
+        }
+      }
+    }
+    await raceChildClose(child, isClosed, 5000);
+    return;
+  }
+
+  try {
+    process.kill(-childPid, "SIGTERM");
+  } catch {
+    if (!isClosed()) {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // The child may have exited between the liveness check and fallback.
+      }
+    }
+  }
+
+  await raceChildClose(child, isClosed, 250);
+  if (isClosed()) {
+    return;
+  }
+
+  try {
+    process.kill(-childPid, "SIGKILL");
+  } catch {
+    if (!isClosed()) {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // The child may have exited between the liveness check and fallback.
+      }
+    }
+  }
+
+  await raceChildClose(child, isClosed, 5000);
+}
+
+async function raceChildClose(
+  child: ChildProcessWithoutNullStreams,
+  isClosed: () => boolean,
+  timeoutMs: number,
+): Promise<void> {
+  if (isClosed()) {
+    return;
+  }
+
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = (): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      child.removeListener("close", onClose);
+      clearTimeout(timeout);
+      resolve();
+    };
+    const onClose = (): void => {
+      finish();
+    };
+    const timeout = setTimeout(finish, timeoutMs);
+    timeout.unref();
+    child.once("close", onClose);
+  });
 }
 
 function createProgressTracker(): RunningExecutableProgressTracker {
@@ -581,6 +829,7 @@ function buildRunMetrics(
   attempt: SpawnAttempt,
   durationMs: number,
   executionQueue?: ExecutionQueueMetrics,
+  cancelled = false,
 ): RunExecutableMetrics {
   return {
     childTool: normalizeToolName(input.tool),
@@ -588,6 +837,7 @@ function buildRunMetrics(
     exitCode: attempt.exitCode,
     signal: attempt.signal,
     timedOut: attempt.timedOut,
+    ...(cancelled ? { cancelled: true } : {}),
     stdoutBytes: attempt.stdout.byteLength,
     stderrBytes: attempt.stderr.byteLength,
     stdinBytes: Buffer.byteLength(stdin ?? "", "utf8"),

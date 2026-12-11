@@ -14,6 +14,7 @@ describe("schema", () => {
       ["mcp-schema"],
       ["mcp-run"],
       ["mcp-operation-wait"],
+      ["mcp-operation-cancel"],
       ["mcp-read"],
       ["mcp-find-files"],
       ["mcp-grep"],

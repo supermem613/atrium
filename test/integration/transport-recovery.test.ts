@@ -256,7 +256,7 @@ it("keeps a background run recoverable across an oversized frame and serves run,
     assert.equal(listed.id, listId);
     assert.deepEqual(
       listed.result?.tools?.map((tool) => tool.name).sort(),
-      ["find-files", "grep", "grep-code", "operation-wait", "read", "run", "schema"],
+      ["find-files", "grep", "grep-code", "operation-cancel", "operation-wait", "read", "run", "schema"],
     );
 
     await writeFile(gate, "release");

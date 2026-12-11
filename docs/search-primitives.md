@@ -140,11 +140,11 @@ If a search is still running near the handoff threshold, the tool returns a dura
     },
     "callInMs": 0
   },
-  "message": "Still running. Call atrium.operation-wait with this operationId. Repeat until status is completed or failed."
+  "message": "Still running. Call atrium.operation-wait with this operationId. Repeat until status is completed, failed, or cancelled."
 }
 ```
 
-The `nextCheck` object is prescriptive. Call `atrium.operation-wait` with the returned `operationId`, and repeat while it returns `status: "continue"`. The handle exposes no timeout or wait knob.
+The `nextCheck` object is prescriptive. Call `atrium.operation-wait` with the returned `operationId`, and repeat while it returns `status: "continue"`. Durable terminal statuses are `completed`, `failed`, and `cancelled`. Use `atrium.operation-cancel` with the operation ID to cancel a durable operation. The handle exposes no timeout or wait knob.
 
 Completed search operations put the search result in `result`:
 

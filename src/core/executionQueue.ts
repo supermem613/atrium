@@ -18,6 +18,9 @@ interface PendingAcquire {
   activeAtEnqueue: number;
   depthAtEnqueue: number;
   resolve: (permit: ExecutionQueuePermit) => void;
+  reject: (error: Error) => void;
+  signal?: AbortSignal;
+  abortListener?: () => void;
 }
 
 export class ExecutionQueue {
@@ -30,9 +33,12 @@ export class ExecutionQueue {
     }
   }
 
-  public acquire(): Promise<ExecutionQueuePermit> {
+  public acquire(signal?: AbortSignal): Promise<ExecutionQueuePermit> {
     const requestedAt = Date.now();
     const activeAtEnqueue = this.active;
+    if (signal?.aborted === true) {
+      return Promise.reject(createAbortError());
+    }
     if (this.active < this.limit) {
       this.active += 1;
       return Promise.resolve(this.createPermit({
@@ -42,13 +48,28 @@ export class ExecutionQueue {
       }));
     }
 
-    return new Promise((resolve) => {
-      this.pending.push({
+    return new Promise((resolve, reject) => {
+      const pending: PendingAcquire = {
         requestedAt,
         activeAtEnqueue,
         depthAtEnqueue: this.pending.length + 1,
         resolve,
-      });
+        reject,
+        signal,
+        abortListener: undefined,
+      };
+      if (signal !== undefined) {
+        pending.abortListener = () => {
+          const index = this.pending.indexOf(pending);
+          if (index >= 0) {
+            this.pending.splice(index, 1);
+          }
+          signal.removeEventListener("abort", pending.abortListener as () => void);
+          pending.reject(createAbortError());
+        };
+        signal.addEventListener("abort", pending.abortListener, { once: true });
+      }
+      this.pending.push(pending);
     });
   }
 
@@ -60,7 +81,7 @@ export class ExecutionQueue {
     };
   }
 
-  private createPermit(input: Omit<PendingAcquire, "resolve">): ExecutionQueuePermit {
+  private createPermit(input: Omit<PendingAcquire, "resolve" | "reject" | "abortListener">): ExecutionQueuePermit {
     let released = false;
     const metrics = {
       queueLimit: this.limit,
@@ -93,6 +114,10 @@ export class ExecutionQueue {
       if (next === undefined) {
         return;
       }
+      if (next.abortListener !== undefined) {
+        next.signal?.removeEventListener("abort", next.abortListener);
+        next.abortListener = undefined;
+      }
       this.active += 1;
       next.resolve(this.createPermit(next));
     }
@@ -100,3 +125,9 @@ export class ExecutionQueue {
 }
 
 export const defaultExecutionQueue = new ExecutionQueue();
+
+function createAbortError(): Error {
+  const error = new Error("Operation was cancelled.");
+  error.name = "AbortError";
+  return error;
+}

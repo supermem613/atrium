@@ -82,6 +82,20 @@ describe("mcp debug CLI verbs expose stable payloads and perf reports", { concur
       },
     },
     {
+      name: "operation-cancel",
+      toolName: "operation-cancel",
+      buildToolArgs: () => ({ operationId: "missing-operation" }),
+      assertContract: (payload) => {
+        assert.equal(payload.ok, false);
+        assert.equal(payload.status, "failed");
+        assert.equal(payload.cancelled, false);
+        assert.equal(payload.operationId, "missing-operation");
+        const errorPayload = payload.error as Record<string, unknown> | undefined;
+        assert.ok(errorPayload);
+        assert.equal(errorPayload?.code, "UnknownRun");
+      },
+    },
+    {
       name: "read",
       toolName: "read",
       buildToolArgs: (fixture) => ({

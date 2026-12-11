@@ -5,6 +5,7 @@ Atrium is a Copilot CLI extension that supersedes the host's built-in tool primi
 - `schema` discovers how a target executable wants to be called.
 - `run` executes a target executable with an argument vector and returns a compact JSON result.
 - `operation-wait` waits for a durable operation handle handed off by any Atrium tool.
+- `operation-cancel` cancels a durable operation only when its process tree is verified as Atrium-owned.
 - `read` reads UTF-8 text files with deterministic line-range clamping.
 - `find-files`, `grep`, and `grep-code` search local files through first-class MCP primitives backed by an in-process native search engine, a napi-rs addon embedding ripgrep's crates. The addon is the only search engine, so search fails hard when the addon is missing. `atrium doctor` reports the native-addon health check and fails when the addon is absent.
 
@@ -45,7 +46,7 @@ Transport diagnostics are a stable observability contract. Atrium emits `ATRIUM_
 
 ## Reliability contracts
 
-- Durable operation snapshots are replaced atomically at `result.json`, so no temporary absence is exposed between writes. Persisted snapshots include `ownerPid` and `childPid`; if the owner process exits, `operation-wait` performs terminal `OwnerProcessExited` recovery rather than leaving the handle indefinitely running.
+- Durable operation snapshots are replaced atomically at `result.json`, so no temporary absence is exposed between writes. Persisted snapshots include `ownerPid` and `childPid`; run handoffs and `operation-wait` continue envelopes expose `childPid` when an owned subprocess exists. If the owner process exits, `operation-wait` performs terminal `OwnerProcessExited` recovery rather than leaving the handle indefinitely running.
 - Search runtime failures return structured JSON error envelopes: `InvalidRoot` identifies an invalid search root, and `SearchError` identifies a native search failure. `run` file-input failures before process spawn use `InputFileError`.
 - `atrium.run` resolves its default `cwd` from MCP client roots returned by `roots/list` and `notifications/roots/list_changed`, using `process.cwd()` only as a fallback.
 
@@ -179,9 +180,9 @@ operation store and returns an `operationId`, a `resultPath`, and a prescriptive
 process result settles.
 
 `nextCheck` names exactly what the caller does next: the `operation-wait` tool
-with that `operationId`. The handle exposes no timeout or wait knob, so callers
-cannot imply a cancel or abort the server does not support. Atrium keeps fixed
-server-side execution deadlines instead of caller-tuned operation timeouts.
+with that `operationId`. The handle exposes no timeout or wait knob; cancellation
+is a separate `operation-cancel` request. Atrium keeps fixed server-side
+execution deadlines instead of caller-tuned operation timeouts.
 
 ```json
 {
@@ -190,8 +191,9 @@ server-side execution deadlines instead of caller-tuned operation timeouts.
   "operationId": "atrium-...",
   "resultPath": "C:\\...\\result.json",
   "startedAt": "2026-...Z",
+  "childPid": 1234,
   "nextCheck": { "tool": "atrium.operation-wait", "arguments": { "operationId": "atrium-..." }, "callInMs": 0 },
-  "message": "Still running. Call atrium.operation-wait with this operationId. Repeat until status is completed or failed."
+  "message": "Still running. Call atrium.operation-wait with this operationId. Repeat until status is completed, failed, or cancelled."
 }
 ```
 
@@ -202,17 +204,26 @@ running after that budget, it returns `status: "continue"`,
 and continue payloads carry only `stdoutBytes` and `stderrBytes`,
 cumulative byte counters that act as a liveness signal; they never
 carry the child stdout, the child stderr, or a progress snapshot.
+They also expose `childPid` when an owned subprocess exists.
 The child output is delivered exactly once, in the terminal payload,
 under its own inline output cap and `{file, bytes}` spill. A later
 `operation-wait` waits for completion or the fixed request-safe
 window; there is no progress-driven early return, so a chatty child
 no longer shortens the budget. Once terminal it returns the snapshot
 with `status:
-"completed"` or `status: "failed"`, `completedAt`, and the `result` or `error`.
+"completed"`, `status: "failed"`, or `status: "cancelled"`, `completedAt`, and
+the `result` or `error`.
 It recovers from the persisted snapshot at `resultPath` when the handle is no
 longer in server memory. The request-safe response budget does not change the
 underlying operation lifetime: executable runs retain their fixed four-hour
 timeout, while native searches retain their fixed 59-second timeout.
+
+`operation-cancel` is strictly scoped to Atrium-owned process trees. It uses
+the operation snapshot and `cancel.json` IPC to request termination, rechecks
+ownership before acting, and is safe after the owner process exits. Terminal
+operations return `alreadyTerminal`; unverified, unowned, or stale PIDs return
+an error and are never killed. Cancellation does not fall back to caller-supplied
+or otherwise unverified process IDs.
 
 The local `atrium mcp-run` debug command exposes `--request-timeout-ms` because it
 owns its MCP client. That option is only for local debugging. It reissues
@@ -308,7 +319,7 @@ bun run benchmark -- --command node-version --iterations 15 --warmup 3
 ## Surface registry and advertised instructions
 
 Atrium groups its tools into three surfaces: `core` (`schema`, `run`,
-`operation-wait`), `read` (`read`), and `search` (`grep`, `grep-code`,
+`operation-wait`, `operation-cancel`), `read` (`read`), and `search` (`grep`, `grep-code`,
 `find-files`). The registry in `src\mcp\surfaces.ts` is the single source of
 truth for each surface: it owns the tool registrations, the per-surface
 instruction fragment, and the surface's tool names.

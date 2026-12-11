@@ -2,7 +2,7 @@ import { z } from "zod";
 import { isAbsolute, join } from "node:path";
 import type { McpServer, ToolCallback } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { introspectTool, type IntrospectToolResult } from "../core/introspect.js";
-import { adoptBackgroundRun, waitForBackgroundRun, withLongRunningDefault } from "../core/backgroundRuns.js";
+import { adoptBackgroundRun, cancelBackgroundRun, waitForBackgroundRun, withLongRunningDefault } from "../core/backgroundRuns.js";
 import { RunExecutableInput, RunExecutableResult, startExecutableRun } from "../core/runner.js";
 import { ExecutionQueue } from "../core/executionQueue.js";
 import { toolErrorResult, toolTextResult } from "./format.js";
@@ -517,6 +517,17 @@ function coreTools(deps: SurfaceDeps): ToolRegistration[] {
       },
       async ({ operationId }) => toolTextResult(await waitForBackgroundRun(operationId, { requestSafeWaitMs: deps.waitTimeoutMs })),
     ),
+    defineTool(
+      "operation-cancel",
+      {
+        title: "Cancel a durable operation",
+        description: "Cancel a durable Atrium-owned background operation and terminate its owned process tree. Returns alreadyTerminal when the operation is already finished, or an error without killing unverified PIDs.",
+        inputSchema: {
+          operationId: z.string().min(1).describe("Durable operationId returned by an Atrium tool handoff."),
+        },
+      },
+      async ({ operationId }) => toolTextResult(await cancelBackgroundRun(operationId)),
+    ),
   ];
 }
 
@@ -702,6 +713,8 @@ const instructionPreamble = [
 const coreInstructionFragment = [
   "Handoff contract:",
   "- When a tool returns status running with an operationId, it also returns a nextCheck object naming exactly what to call next: the operation-wait tool with that operationId.",
+  "- Use operation-cancel to terminate a durable Atrium-owned background operation and its process tree. It returns alreadyTerminal when the operation is already finished and returns an error without killing unverified PIDs.",
+  "- Run handoffs and operation-wait continue envelopes include childPid when an owned subprocess exists.",
   "- Atrium hands off after a fixed 10-second request-safe wait. Each operation-wait call waits up to 10 seconds and may return status continue with mustReissueWait true and nextWaitAfterMs 0. There is no caller-configurable polling interval.",
   "- At the first running or continue handoff, do not occupy the parent with repeated operation-wait calls. If the atrium-waiter plugin agent is available in this session, start exactly one background waiter and give it operationId, resultPath, objective, expected result shape, and an observation budget.",
   "- The waiter owns operation-wait, returns only terminal evidence or waiter_timeout, never reruns the original command, and notifies the parent once. The parent continues independent work and does not fixed-poll Atrium or read_agent.",
