@@ -50,6 +50,7 @@ export interface SurfaceDeps {
   backgroundHandoffAfterMs: number;
   waitTimeoutMs: number;
   searchClient: SearchClientLike;
+  resolveDefaultCwd?: () => Promise<string | undefined>;
 }
 
 // A single MCP tool. register() erases the per-tool input-schema generic so
@@ -249,6 +250,7 @@ async function runWithHandoff(
   input: RunExecutableInput,
   backgroundHandoffAfterMs: number,
   executionOptions: { executionQueue?: ExecutionQueue | false } = {},
+  resolveDefaultCwd?: () => Promise<string | undefined>,
 ): Promise<(RunExecutableResult | Awaited<ReturnType<typeof adoptBackgroundRun>>) & { invocation: RunInvocation }> {
   // Echo the caller's file references, not resolved contents or stdin.
   const invocation: RunInvocation = {
@@ -256,7 +258,14 @@ async function runWithHandoff(
     args: input.args ?? [],
     ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
   };
-  const running = await startExecutableRun(withLongRunningDefault(input), executionOptions);
+  let effectiveInput = input;
+  if (input.cwd === undefined) {
+    const effectiveCwd = await resolveDefaultCwd?.();
+    if (effectiveCwd !== undefined) {
+      effectiveInput = { ...input, cwd: effectiveCwd };
+    }
+  }
+  const running = await startExecutableRun(withLongRunningDefault(effectiveInput), executionOptions);
   const completion = running.result.then((result) => ({ ...result, invocation }));
   const result = await waitForResultOrTimeout(completion, backgroundHandoffAfterMs);
   if (result !== undefined) {
@@ -471,7 +480,12 @@ function coreTools(deps: SurfaceDeps): ToolRegistration[] {
       async (input) => {
         const startedAtMs = Date.now();
         try {
-          return toolTextResult(await runWithHandoff(input, deps.backgroundHandoffAfterMs, deps.executionOptions));
+          return toolTextResult(await runWithHandoff(
+            input,
+            deps.backgroundHandoffAfterMs,
+            deps.executionOptions,
+            deps.resolveDefaultCwd,
+          ));
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           const invocation: RunInvocation = {
