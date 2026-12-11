@@ -5,6 +5,7 @@ dist/
 *.log
 test-results/
 package-lock.json
+.github/plugin/mcp.json
 
 # Native addon (atrium-search) build artifacts
 crates/atrium-search/target/
