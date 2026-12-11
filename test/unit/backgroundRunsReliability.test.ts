@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert";
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -9,6 +9,49 @@ import { startExecutableRun } from "../../src/core/runner.js";
 import { atriumTempPath } from "../../src/core/tempPaths.js";
 
 describe("background run reliability red regression", () => {
+  // Guards Linux CI run 48698631705. Shared test handles hid an unref'ed wait
+  // deadline. Awaited waits must keep Node alive, but idle watchers must not.
+  for (const mode of ["in-process", "persisted", "legacy"] as const) {
+    it(`${mode} waits return continue and let an otherwise idle process exit`, async () => {
+      const directory = atriumTempPath("test-liveness", reliableOperationId(mode));
+      await mkdir(directory, { recursive: true });
+      const childScript = `
+        import { mkdir, writeFile } from "node:fs/promises";
+        import { dirname } from "node:path";
+        import { adoptBackgroundRun, waitForBackgroundRun } from ${JSON.stringify(new URL("../../src/core/backgroundRuns.ts", import.meta.url).href)};
+        import { atriumTempPath } from ${JSON.stringify(new URL("../../src/core/tempPaths.ts", import.meta.url).href)};
+        const mode = ${JSON.stringify(mode)};
+        const startedAt = new Date().toISOString();
+        let operationId;
+        if (mode === "in-process") {
+          const handle = await adoptBackgroundRun({ startedAt, result: new Promise(() => {}) });
+          operationId = handle.operationId;
+        } else {
+          operationId = "liveness-fixture";
+          const resultPath = atriumTempPath("background-runs", operationId, "result.json");
+          await mkdir(dirname(resultPath), { recursive: true });
+          await writeFile(resultPath, JSON.stringify({
+            ok: true, status: "running", operationId, resultPath, startedAt,
+            ...(mode === "persisted" ? { ownerPid: process.pid } : {}),
+          }));
+        }
+        const result = await waitForBackgroundRun(operationId, { requestSafeWaitMs: 50 });
+        console.log(result.status);
+      `;
+      try {
+        const stdout = execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", childScript], {
+          encoding: "utf8",
+          // Measured at 200 ms. Keep startup headroom within the existing 10s test budget.
+          timeout: 10_000,
+          env: { ...process.env, TMPDIR: directory, TMP: directory, TEMP: directory },
+        });
+        assert.equal(stdout.trim(), "continue");
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
+    });
+  }
+
   it("adopted background run persists numeric ownerPid matching process.pid into result.json", async () => {
     await withGate(async (gatePath) => {
       let handle: Awaited<ReturnType<typeof adoptBackgroundRun>> | undefined;

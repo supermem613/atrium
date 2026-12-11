@@ -857,7 +857,6 @@ async function waitForNextBackgroundEvent(record: BackgroundRunRecord, timeoutMs
   let timeoutHandle: NodeJS.Timeout | undefined;
   const deadlinePromise = new Promise<"timeout">((resolve) => {
     timeoutHandle = setTimeout(() => resolve("timeout"), timeoutMs);
-    timeoutHandle.unref();
   });
   let resolveWake: ((event: "wake") => void) | undefined;
   const wakePromise = new Promise<"wake">((resolve) => {
