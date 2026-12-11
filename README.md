@@ -26,6 +26,9 @@ Copilot CLI on Windows often wraps simple CLI calls in PowerShell. That adds pro
 - returns routing fields plus the original invocation in MCP run results: `ok`, `tool`, `timingMs`, `invocation`, stdout/stderr, and errors
 - limits one MCP server process to 4 concurrent child executions and reports queue metrics in run results
 - discovers tool schemas by trying `<tool> schema`, then falls back to `<tool> --help`
+- reports structured JSON error envelopes for search runtime failures (`InvalidRoot`/`SearchError`) and pre-spawn run file failures (`InputFileError`)
+- recovers dead-owner operation waits with terminal `OwnerProcessExited` status while preserving `ownerPid` and `childPid`
+- follows MCP client roots for `atrium.run`'s default working directory, via `roots/list` and `notifications/roots/list_changed`, with `process.cwd()` fallback
 - keeps PowerShell available only for real scripting, control flow, pipelines, and interactive commands
 
 Current benchmark signal on Marcus's Windows machine:

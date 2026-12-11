@@ -26,6 +26,7 @@ import {
   type DiagnosticSink,
 } from "./mcp/transportDiagnostics.js";
 import { RecoveringStdioTransport } from "./mcp/recoveringStdioTransport.js";
+import { attachClientRootsTracker } from "./mcp/clientRoots.js";
 
 const packageVersion = (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version;
 
@@ -53,11 +54,13 @@ export function createAtriumServer(options: AtriumServerOptions = {}): McpServer
     repositoryExcludes: options.searchRepositoryExcludes,
   });
 
+  let resolveDefaultCwd: () => Promise<string | undefined> = async () => undefined;
   const surfaces = selectEnabledSurfaces(createSurfaces({
     executionOptions,
     backgroundHandoffAfterMs,
     waitTimeoutMs,
     searchClient,
+    resolveDefaultCwd: () => resolveDefaultCwd(),
   }), options.surfaces);
 
   const server = new McpServer(
@@ -69,6 +72,8 @@ export function createAtriumServer(options: AtriumServerOptions = {}): McpServer
       instructions: composeInstructions(surfaces),
     },
   );
+
+  resolveDefaultCwd = attachClientRootsTracker(server);
 
   for (const surface of surfaces) {
     for (const tool of surface.tools) {

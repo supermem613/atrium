@@ -35,6 +35,7 @@ export interface RunningExecutable {
   startedAt: string;
   progress: Readonly<RunningExecutableProgress>;
   result: Promise<RunExecutableResult>;
+  getPid?: () => number | undefined;
 }
 
 export interface StartExecutableRunOptions {
@@ -93,6 +94,7 @@ interface SpawnAttempt {
   exitCode: number | null;
   signal: NodeJS.Signals | null;
   timedOut: boolean;
+  childPid?: number;
   spawnError?: NodeJS.ErrnoException;
   stdinError?: NodeJS.ErrnoException;
 }
@@ -120,12 +122,14 @@ export async function startExecutableRun(input: RunExecutableInput, options: Sta
   const startedAt = Date.now();
   const startedAtIso = new Date(startedAt).toISOString();
   const progress = createProgressTracker();
+  let childPid: number | undefined;
   if (input.tool.trim().length === 0) {
     return {
       startedAt: startedAtIso,
       get progress() {
         return progress.snapshot;
       },
+      getPid: () => childPid,
       result: Promise.resolve(failedBeforeSpawn(input, args, stdin, startedAt, "InvalidTool", "Tool name is required.")),
     };
   }
@@ -136,6 +140,7 @@ export async function startExecutableRun(input: RunExecutableInput, options: Sta
       get progress() {
         return progress.snapshot;
       },
+      getPid: () => childPid,
       result: Promise.resolve(failedBeforeSpawn(
         input,
         args,
@@ -152,12 +157,17 @@ export async function startExecutableRun(input: RunExecutableInput, options: Sta
     const permit = await acquireExecutionPermit(options.executionQueue);
     try {
       const cachedResolvedTool = getCachedResolvedTool(input.tool);
-      let attempt = await spawnOnce(input, cachedResolvedTool ?? input.tool, args, stdin, timeoutMs, progress);
+      const onSpawn = (pid: number | undefined): void => {
+        childPid = pid;
+      };
+      let attempt = await spawnOnce(input, cachedResolvedTool ?? input.tool, args, stdin, timeoutMs, progress, onSpawn);
+      childPid = attempt.childPid;
 
       if (attempt.spawnError !== undefined && cachedResolvedTool === undefined && shouldResolveAfterFailure(input.tool, attempt.spawnError)) {
         const resolved = await resolveTool(input.tool);
         if (resolved !== input.tool) {
-          attempt = await spawnOnce(input, resolved, args, stdin, timeoutMs, progress);
+          attempt = await spawnOnce(input, resolved, args, stdin, timeoutMs, progress, onSpawn);
+          childPid = attempt.childPid;
         }
       }
 
@@ -198,6 +208,7 @@ export async function startExecutableRun(input: RunExecutableInput, options: Sta
     get progress() {
       return progress.snapshot;
     },
+    getPid: () => childPid,
     result,
   };
 }
@@ -210,7 +221,15 @@ async function acquireExecutionPermit(executionQueue: ExecutionQueue | false | u
   return (executionQueue ?? defaultExecutionQueue).acquire();
 }
 
-async function spawnOnce(input: RunExecutableInput, tool: string, args: string[], stdin: string | undefined, timeoutMs: number, progress?: RunningExecutableProgressTracker): Promise<SpawnAttempt> {
+async function spawnOnce(
+  input: RunExecutableInput,
+  tool: string,
+  args: string[],
+  stdin: string | undefined,
+  timeoutMs: number,
+  progress?: RunningExecutableProgressTracker,
+  onSpawn?: (pid: number | undefined) => void,
+): Promise<SpawnAttempt> {
   const stdoutChunks: Buffer[] = [];
   const stderrChunks: Buffer[] = [];
   const prepared = await prepareSpawn(tool, withPythonUtf8Mode(tool, args));
@@ -221,6 +240,7 @@ async function spawnOnce(input: RunExecutableInput, tool: string, args: string[]
       windowsHide: true,
       windowsVerbatimArguments: prepared.windowsVerbatimArguments,
     });
+    onSpawn?.(typeof child.pid === "number" ? child.pid : undefined);
   } catch (error) {
     return {
       tool: prepared.displayTool,
@@ -233,6 +253,7 @@ async function spawnOnce(input: RunExecutableInput, tool: string, args: string[]
     };
   }
 
+  const childPid = typeof child.pid === "number" ? child.pid : undefined;
   let timedOut = false;
   let spawnError: NodeJS.ErrnoException | undefined;
   let stdinError: NodeJS.ErrnoException | undefined;
@@ -287,6 +308,7 @@ async function spawnOnce(input: RunExecutableInput, tool: string, args: string[]
     exitCode,
     signal,
     timedOut,
+    childPid,
     spawnError,
     stdinError,
   };

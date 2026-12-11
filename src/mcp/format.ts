@@ -8,3 +8,15 @@ export function toolTextResult(value: unknown) {
     ],
   };
 }
+
+export function toolErrorResult(value: unknown) {
+  return {
+    content: [
+      {
+        type: "text" as const,
+        text: JSON.stringify(value),
+      },
+    ],
+    isError: true,
+  };
+}

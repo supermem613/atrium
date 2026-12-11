@@ -5,7 +5,7 @@ import { introspectTool, type IntrospectToolResult } from "../core/introspect.js
 import { adoptBackgroundRun, waitForBackgroundRun, withLongRunningDefault } from "../core/backgroundRuns.js";
 import { RunExecutableInput, RunExecutableResult, startExecutableRun } from "../core/runner.js";
 import { ExecutionQueue } from "../core/executionQueue.js";
-import { toolTextResult } from "./format.js";
+import { toolErrorResult, toolTextResult } from "./format.js";
 import { SEARCH_POLICY_CONTEXT } from "./searchPolicy.js";
 import { normalizeSearchResult } from "../core/search/normalize.js";
 import { readTextFileSlice } from "../core/readFile.js";
@@ -14,6 +14,17 @@ import type { SearchClientLike } from "../core/search/types.js";
 
 const defaultSearchTimeoutMs = 59_000;
 const searchExclude = scalarOrArrayInput(z.string().min(1), { nonEmpty: true });
+
+export function formatSearchError(error: unknown, timingMs: number, root?: string) {
+  const message = error instanceof Error ? error.message : String(error);
+  const code = /^invalid root:/i.test(message) ? "InvalidRoot" : "SearchError";
+  return {
+    ok: false,
+    error: { code, message },
+    timingMs,
+    ...(root !== undefined ? { root } : {}),
+  };
+}
 
 export const fileMaxOptionDescription =
   "Native produced-result cap: maximum number of file paths to return. Truncation is reported.";
@@ -39,6 +50,7 @@ export interface SurfaceDeps {
   backgroundHandoffAfterMs: number;
   waitTimeoutMs: number;
   searchClient: SearchClientLike;
+  resolveDefaultCwd?: () => Promise<string | undefined>;
 }
 
 // A single MCP tool. register() erases the per-tool input-schema generic so
@@ -238,6 +250,7 @@ async function runWithHandoff(
   input: RunExecutableInput,
   backgroundHandoffAfterMs: number,
   executionOptions: { executionQueue?: ExecutionQueue | false } = {},
+  resolveDefaultCwd?: () => Promise<string | undefined>,
 ): Promise<(RunExecutableResult | Awaited<ReturnType<typeof adoptBackgroundRun>>) & { invocation: RunInvocation }> {
   // Echo the caller's file references, not resolved contents or stdin.
   const invocation: RunInvocation = {
@@ -245,7 +258,14 @@ async function runWithHandoff(
     args: input.args ?? [],
     ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
   };
-  const running = await startExecutableRun(withLongRunningDefault(input), executionOptions);
+  let effectiveInput = input;
+  if (input.cwd === undefined) {
+    const effectiveCwd = await resolveDefaultCwd?.();
+    if (effectiveCwd !== undefined) {
+      effectiveInput = { ...input, cwd: effectiveCwd };
+    }
+  }
+  const running = await startExecutableRun(withLongRunningDefault(effectiveInput), executionOptions);
   const completion = running.result.then((result) => ({ ...result, invocation }));
   const result = await waitForResultOrTimeout(completion, backgroundHandoffAfterMs);
   if (result !== undefined) {
@@ -258,10 +278,13 @@ async function runWithHandoff(
 async function runSearchWithHandoff(
   search: () => Promise<unknown>,
   backgroundHandoffAfterMs: number,
+  root?: string,
 ): Promise<unknown> {
   const startedAtMs = Date.now();
   const startedAt = new Date().toISOString();
-  const timed = search().then((value) => withTimingMs(value, Date.now() - startedAtMs));
+  const timed = search()
+    .catch((error) => formatSearchError(error, Date.now() - startedAtMs, root))
+    .then((value) => withTimingMs(value, Date.now() - startedAtMs));
   const completed = await waitForResultOrTimeout(timed, backgroundHandoffAfterMs);
   if (completed !== undefined) {
     return completed;
@@ -454,7 +477,34 @@ function coreTools(deps: SurfaceDeps): ToolRegistration[] {
           stdin: z.union([z.string(), z.object({ file: z.string().min(1) })]).optional().describe("Optional stdin content. Use {file} to read UTF-8 stdin content from a file."),
         },
       },
-      async (input) => toolTextResult(await runWithHandoff(input, deps.backgroundHandoffAfterMs, deps.executionOptions)),
+      async (input) => {
+        const startedAtMs = Date.now();
+        try {
+          return toolTextResult(await runWithHandoff(
+            input,
+            deps.backgroundHandoffAfterMs,
+            deps.executionOptions,
+            deps.resolveDefaultCwd,
+          ));
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          const invocation: RunInvocation = {
+            tool: input.tool,
+            args: input.args ?? [],
+            ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
+          };
+          return toolErrorResult({
+            ok: false,
+            tool: input.tool,
+            timingMs: Date.now() - startedAtMs,
+            error: {
+              code: "InputFileError",
+              message,
+            },
+            invocation,
+          });
+        }
+      },
     ),
     defineTool(
       "operation-wait",
@@ -532,6 +582,7 @@ function searchTools(deps: SurfaceDeps): ToolRegistration[] {
         timeoutMs: defaultSearchTimeoutMs,
       }).then((envelope) => normalizeSearchResult(envelope, spec.kind)),
       deps.backgroundHandoffAfterMs,
+      root,
     ));
 
   // Object-level Zod refine is forbidden here: ListTools would advertise an empty schema.
@@ -626,6 +677,7 @@ function searchTools(deps: SurfaceDeps): ToolRegistration[] {
         timeoutMs: defaultSearchTimeoutMs,
       }).then((envelope) => normalizeSearchResult(envelope, "files")),
       deps.backgroundHandoffAfterMs,
+      root,
     )),
   ));
 
