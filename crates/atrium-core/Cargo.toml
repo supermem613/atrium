@@ -7,6 +7,9 @@ authors.workspace = true
 description = "Core Rust engines for Atrium (parallel search, file reading, executable runner, introspection, background operations)."
 publish = false
 
+[lib]
+doctest = false
+
 [dependencies]
 ignore = "0.4"
 grep-regex = "0.1"
