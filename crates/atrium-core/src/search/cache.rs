@@ -47,6 +47,7 @@ struct CachedTree {
   dirs: Vec<PathBuf>,
   ignore_files: Vec<(PathBuf, u64, u128)>,
   total_bytes: usize,
+  contents_loaded: bool,
 }
 
 #[derive(Hash, PartialEq, Eq, Clone)]
@@ -155,7 +156,14 @@ pub fn search_content_cached(
     .and_then(|cache| cache.get(&key));
 
   let start = Instant::now();
-  let tree = match obtain_fresh_tree(existing, key, &canonical_root, options.all, base_excludes) {
+  let tree = match obtain_fresh_tree(
+    existing,
+    key,
+    &canonical_root,
+    options.all,
+    base_excludes,
+    true,
+  ) {
     Some(tree) => tree,
     None => return search_content(options),
   };
@@ -198,7 +206,14 @@ pub fn search_files_cached(
     .and_then(|cache| cache.get(&key));
 
   let start = Instant::now();
-  let tree = match obtain_fresh_tree(existing, key, &canonical_root, options.all, base_excludes) {
+  let tree = match obtain_fresh_tree(
+    existing,
+    key,
+    &canonical_root,
+    options.all,
+    base_excludes,
+    false,
+  ) {
     Some(tree) => tree,
     None => return search_files(options),
   };
@@ -212,31 +227,39 @@ fn obtain_fresh_tree(
   canonical_root: &Path,
   all: bool,
   base_excludes: &[String],
+  load_content: bool,
 ) -> Option<Arc<CachedTree>> {
-  match existing {
+  let (tree, should_store) = match existing {
     Some(cached) => match revalidate_cached_tree(&cached) {
-      RevalidateOutcome::Fresh(same) => Some(same),
-      RevalidateOutcome::Updated(updated) => {
-        if let Ok(mut cache) = global_search_cache().lock() {
-          cache.put(key, Arc::clone(&updated));
-        }
-        Some(updated)
-      }
+      RevalidateOutcome::Fresh(same) => (same, false),
+      RevalidateOutcome::Updated(updated) => (updated, true),
       RevalidateOutcome::NeedsRebuild => {
-        let rebuilt = build_cached_tree_parallel(canonical_root, all, base_excludes)?;
-        if let Ok(mut cache) = global_search_cache().lock() {
-          cache.put(key, Arc::clone(&rebuilt));
-        }
-        Some(rebuilt)
+        let rebuilt =
+          build_cached_tree_parallel(canonical_root, all, base_excludes, load_content)?;
+        (rebuilt, true)
       }
     },
     None => {
-      let built = build_cached_tree_parallel(canonical_root, all, base_excludes)?;
-      if let Ok(mut cache) = global_search_cache().lock() {
-        cache.put(key, Arc::clone(&built));
-      }
-      Some(built)
+      let built =
+        build_cached_tree_parallel(canonical_root, all, base_excludes, load_content)?;
+      (built, true)
     }
+  };
+
+  if should_store {
+    if let Ok(mut cache) = global_search_cache().lock() {
+      cache.put(key.clone(), Arc::clone(&tree));
+    }
+  }
+
+  if load_content && !tree.contents_loaded {
+    let hydrated = hydrate_tree_contents(&tree)?;
+    if let Ok(mut cache) = global_search_cache().lock() {
+      cache.put(key, Arc::clone(&hydrated));
+    }
+    Some(hydrated)
+  } else {
+    Some(tree)
   }
 }
 
@@ -250,6 +273,7 @@ fn build_cached_tree_parallel(
   canonical_root: &Path,
   all: bool,
   base_excludes: &[String],
+  load_content: bool,
 ) -> Option<Arc<CachedTree>> {
   let mut overrides = OverrideBuilder::new(canonical_root);
   for exclude in base_excludes {
@@ -369,7 +393,7 @@ fn build_cached_tree_parallel(
       let rel_path = relative_display(&walk_root, &path);
       let lane = classify_lane(&path);
 
-      let content = if size <= MAX_CACHED_FILE_BYTES {
+      let content = if load_content && size <= MAX_CACHED_FILE_BYTES {
         match fs::read(&path) {
           Ok(raw) if memchr::memchr(0, &raw).is_none() => {
             let new_total = shared_bytes.fetch_add(raw.len(), Ordering::Relaxed) + raw.len();
@@ -416,6 +440,86 @@ fn build_cached_tree_parallel(
     dirs,
     ignore_files,
     total_bytes,
+    contents_loaded: load_content,
+  }))
+}
+
+fn hydrate_tree_contents(tree: &CachedTree) -> Option<Arc<CachedTree>> {
+  type HydratedChunk = Result<Vec<(usize, Option<Arc<Vec<u8>>>)>, ()>;
+
+  let worker_count = if tree.files.len() < 256 {
+    1
+  } else {
+    thread::available_parallelism()
+      .map(|n| n.get())
+      .unwrap_or(4)
+      .clamp(1, 8)
+      .min(tree.files.len())
+  };
+  let chunk_size = tree.files.len().div_ceil(worker_count);
+
+  let per_worker: Vec<HydratedChunk> = thread::scope(|scope| {
+      let mut handles = Vec::with_capacity(worker_count);
+      for (chunk_idx, chunk) in tree.files.chunks(chunk_size.max(1)).enumerate() {
+        let offset = chunk_idx * chunk_size.max(1);
+        handles.push(scope.spawn(move || {
+          let mut out = Vec::with_capacity(chunk.len());
+          let mut local_total = 0usize;
+          for (local_idx, file) in chunk.iter().enumerate() {
+            let content = if file.size <= MAX_CACHED_FILE_BYTES {
+              match fs::read(&file.abs_path) {
+                Ok(raw) if memchr::memchr(0, &raw).is_none() => {
+                  match local_total.checked_add(raw.len()) {
+                    Some(updated) if updated <= MAX_TOTAL_CACHE_BYTES => {
+                      local_total = updated;
+                      Some(Arc::new(raw))
+                    }
+                    _ => return Err(()),
+                  }
+                }
+                _ => None,
+              }
+            } else {
+              None
+            };
+            out.push((offset + local_idx, content));
+          }
+          Ok(out)
+        }));
+      }
+      handles
+        .into_iter()
+        .map(|handle| match handle.join() {
+          Ok(result) => result,
+          Err(_) => Err(()),
+        })
+        .collect()
+    });
+
+  let mut hydrated_files = tree.files.clone();
+  let mut total_bytes = 0usize;
+  for worker in per_worker {
+    let entries = worker.ok()?;
+    for (idx, content) in entries {
+      if let Some(raw) = &content {
+        total_bytes = total_bytes.checked_add(raw.len())?;
+        if total_bytes > MAX_TOTAL_CACHE_BYTES {
+          return None;
+        }
+      }
+      hydrated_files[idx].content = content;
+    }
+  }
+
+  Some(Arc::new(CachedTree {
+    root: tree.root.clone(),
+    all: tree.all,
+    base_excludes: tree.base_excludes.clone(),
+    files: hydrated_files,
+    dirs: tree.dirs.clone(),
+    ignore_files: tree.ignore_files.clone(),
+    total_bytes,
+    contents_loaded: true,
   }))
 }
 
@@ -555,22 +659,27 @@ fn revalidate_cached_tree(tree: &Arc<CachedTree>) -> RevalidateOutcome {
   let mut total_bytes = tree.total_bytes;
   for (idx, sz, mt) in modified_indices {
     let entry = &mut updated_files[idx];
-    if let Some(old) = &entry.content {
-      total_bytes = total_bytes.saturating_sub(old.len());
-    }
     entry.size = sz;
     entry.mtime_nanos = mt;
-    entry.content = if sz <= MAX_CACHED_FILE_BYTES {
-      match fs::read(&entry.abs_path) {
-        Ok(raw) if memchr::memchr(0, &raw).is_none() => {
-          total_bytes += raw.len();
-          Some(Arc::new(raw))
-        }
-        _ => None,
+    if tree.contents_loaded {
+      if let Some(old) = &entry.content {
+        total_bytes = total_bytes.saturating_sub(old.len());
       }
+      entry.content = if sz <= MAX_CACHED_FILE_BYTES {
+        match fs::read(&entry.abs_path) {
+          Ok(raw) if memchr::memchr(0, &raw).is_none() => {
+            total_bytes += raw.len();
+            Some(Arc::new(raw))
+          }
+          _ => None,
+        }
+      } else {
+        None
+      };
     } else {
-      None
-    };
+      entry.content = None;
+      total_bytes = 0;
+    }
   }
 
   RevalidateOutcome::Updated(Arc::new(CachedTree {
@@ -581,6 +690,7 @@ fn revalidate_cached_tree(tree: &Arc<CachedTree>) -> RevalidateOutcome {
     dirs: tree.dirs.clone(),
     ignore_files: tree.ignore_files.clone(),
     total_bytes,
+    contents_loaded: tree.contents_loaded,
   }))
 }
 
@@ -978,6 +1088,90 @@ mod tests {
     assert_eq!(third.matches.len(), 2);
     assert_eq!(third.matches[0].path, "beta.md");
     assert_eq!(third.matches[1].path, "alpha.rs");
+
+    let _ = fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn find_files_populates_metadata_without_loading_contents_and_grep_hydrates_lazily() {
+    clear_session_search_cache();
+    let dir = temp_dir("lazy");
+    let file = dir.join("alpha.rs");
+    fs::write(&file, "before\n").expect("write");
+
+    let files_req = FilesSearchOptions {
+      root: dir.clone(),
+      all: true,
+      globs: None,
+      excludes: None,
+      max: Some(50),
+      timeout_ms: Some(10_000),
+      perf: false,
+      root_is_file: false,
+      root_name: None,
+    };
+
+    let found = search_files_cached(&files_req, &[]).expect("find files");
+    assert_eq!(found.paths, vec!["alpha.rs"]);
+
+    let canonical_root =
+      fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+    let key = TreeCacheKey {
+      root: canonical_root.clone(),
+      all: true,
+      base_excludes: Vec::new(),
+    };
+    let cached = global_search_cache()
+      .lock()
+      .ok()
+      .and_then(|cache| cache.get(&key))
+      .expect("cached tree");
+    assert!(!cached.contents_loaded);
+    assert_eq!(cached.total_bytes, 0);
+    assert!(cached.files.iter().all(|entry| entry.content.is_none()));
+
+    fs::write(&file, "NEEDLE_EDITED\n").expect("edit");
+    let found = search_files_cached(&files_req, &[]).expect("find files after edit");
+    assert_eq!(found.paths, vec!["alpha.rs"]);
+
+    let cached = global_search_cache()
+      .lock()
+      .ok()
+      .and_then(|cache| cache.get(&key))
+      .expect("revalidated cached tree");
+    assert!(!cached.contents_loaded);
+    assert_eq!(cached.total_bytes, 0);
+    assert!(cached.files.iter().all(|entry| entry.content.is_none()));
+
+    let content_req = ContentSearchOptions {
+      root: dir.clone(),
+      query: "NEEDLE_EDITED".to_string(),
+      regex: false,
+      all: true,
+      globs: None,
+      excludes: None,
+      type_defs: None,
+      type_select: None,
+      type_negate: None,
+      max: Some(50),
+      timeout_ms: Some(10_000),
+      perf: false,
+      root_is_file: false,
+      root_name: None,
+      priority_lanes: true,
+    };
+
+    let searched = search_content_cached(&content_req, &[]).expect("grep after hydration");
+    assert_eq!(searched.matches.len(), 1);
+    assert_eq!(searched.matches[0].path, "alpha.rs");
+
+    let hydrated = global_search_cache()
+      .lock()
+      .ok()
+      .and_then(|cache| cache.get(&key))
+      .expect("hydrated cached tree");
+    assert!(hydrated.contents_loaded);
+    assert!(hydrated.total_bytes > 0);
 
     let _ = fs::remove_dir_all(&dir);
   }
