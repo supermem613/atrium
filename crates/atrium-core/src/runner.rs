@@ -532,6 +532,7 @@ fn execute_worker(
 struct PreparedSpawn {
   command: String,
   args: Vec<String>,
+  #[cfg(windows)]
   windows_verbatim_raw_arg: Option<String>,
 }
 
@@ -563,6 +564,7 @@ fn prepare_spawn(tool: &str, args: Vec<String>) -> PreparedSpawn {
   PreparedSpawn {
     command: tool.to_string(),
     args,
+    #[cfg(windows)]
     windows_verbatim_raw_arg: None,
   }
 }
@@ -1003,6 +1005,7 @@ fn quote_windows_command_argument(value: &str) -> String {
   }
 }
 
+#[cfg(any(windows, test))]
 fn is_python_interpreter(tool: &str) -> bool {
   let file_name = Path::new(tool)
     .file_name()
@@ -1031,6 +1034,7 @@ fn is_python_interpreter(tool: &str) -> bool {
   }
 }
 
+#[cfg(any(windows, test))]
 fn leading_options_request_utf8_mode(args: &[String]) -> bool {
   let mut i = 0;
   while i < args.len() {

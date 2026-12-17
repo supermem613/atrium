@@ -3,12 +3,12 @@ import os from "node:os";
 import path from "node:path";
 import { joinSession } from "@github/copilot-sdk/extension";
 
-// Self-contained Atrium v3.0.0 Copilot CLI extension shim.
+// Self-contained Atrium v3.0.1 Copilot CLI extension shim.
 // Zero imports from dist/ or src/: the native Rust `atrium` binary serves all
 // MCP tools and CLI commands, while this thin ESM shim delivers surface-tailored
 // additionalContext guardrails and search-policy hooks to Copilot CLI.
 
-const VERSION = "3.0.0";
+const VERSION = "3.0.1";
 const FULL_REINJECTION_INTERVAL = 20;
 
 const SURFACE_ORDER = ["core", "read", "search"];

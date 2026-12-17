@@ -142,7 +142,7 @@ fn mcp_initialize_lists_all_eight_tools_and_version_3() {
   let mut guard = shared_client().lock().expect("shared MCP client");
   let (client, init) = &mut *guard;
   assert_eq!(init["result"]["serverInfo"]["name"], "atrium");
-  assert_eq!(init["result"]["serverInfo"]["version"], "3.0.0");
+  assert_eq!(init["result"]["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
   let instructions = init["result"]["instructions"].as_str().unwrap_or("");
   assert!(instructions.contains("Atrium runs named CLIs"));
   assert!(instructions.contains("Read contract:"));
@@ -267,7 +267,7 @@ fn mcp_run_denies_shells_and_handles_file_args_and_background_handoff() {
     );
     assert!(!is_err, "unexpected error: {res}");
     assert_eq!(res["ok"], true);
-    assert_eq!(res["stdout"].as_str().unwrap().trim(), "3.0.0");
+    assert_eq!(res["stdout"].as_str().unwrap().trim(), env!("CARGO_PKG_VERSION"));
 
     // Cached schema introspection
     let t0 = Instant::now();
@@ -418,7 +418,7 @@ fn cli_subcommands_return_v3_contract() {
   });
 
   assert!(ver.status.success());
-  assert_eq!(String::from_utf8_lossy(&ver.stdout).trim(), "3.0.0");
+  assert_eq!(String::from_utf8_lossy(&ver.stdout).trim(), env!("CARGO_PKG_VERSION"));
 
   assert!(doc.status.success());
   let doc_json: Value = serde_json::from_slice(&doc.stdout).unwrap();
@@ -426,7 +426,7 @@ fn cli_subcommands_return_v3_contract() {
 
   assert!(schema.status.success());
   let s_json: Value = serde_json::from_slice(&schema.stdout).unwrap();
-  assert_eq!(s_json["cliVersion"], "3.0.0");
+  assert_eq!(s_json["cliVersion"], env!("CARGO_PKG_VERSION"));
   assert_eq!(s_json["commandCount"], 14);
 
   assert!(cfg.status.success());
