@@ -14,4 +14,5 @@ grep-searcher = "0.1"
 memchr = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }

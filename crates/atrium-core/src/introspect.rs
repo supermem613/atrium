@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::artifacts::OutputValue;
+use crate::runner::{
+  resolve_tool_path, run_executable, FileOrTextValue, RunExecutableInput, StartExecutableRunOptions,
+};
 
 pub const INTROSPECTION_TIMEOUT_MS: u64 = 30_000;
 pub const HELP_INLINE_BYTES: usize = 4_000;
@@ -110,6 +113,56 @@ pub fn build_executable_cache_key(resolved_exe_path: &str, cwd: &str) -> Option<
     mtime_nanos,
     cwd
   ))
+}
+
+/// Introspect an executable by probing `schema` (JSON) then `--help`, with
+/// mtime+size+cwd validated caching.
+pub fn introspect_tool(
+  tool: &str,
+  cwd: Option<&str>,
+  options: StartExecutableRunOptions,
+) -> IntrospectToolResult {
+  let effective_cwd = cwd.map(str::to_owned).or_else(|| {
+    std::env::current_dir()
+      .ok()
+      .map(|p| p.to_string_lossy().into_owned())
+  });
+  let cache_key = resolve_tool_path(tool).and_then(|resolved| {
+    build_executable_cache_key(&resolved, effective_cwd.as_deref().unwrap_or(""))
+  });
+
+  introspect_tool_with_runner(tool, cache_key.as_deref(), |t, probe_args, timeout_ms| {
+    let input = RunExecutableInput {
+      tool: t.to_string(),
+      args: probe_args
+        .iter()
+        .map(|s| FileOrTextValue::Text((*s).to_string()))
+        .collect(),
+      cwd: cwd.map(str::to_owned),
+      stdin: None,
+      timeout_ms: Some(timeout_ms),
+    };
+    match run_executable(&input, options.clone()) {
+      Ok(res) => ProbeRunOutcome {
+        ok: res.ok,
+        stdout: res.stdout,
+        stderr: res.stderr,
+        error: res.error.map(|e| IntrospectError {
+          code: e.code,
+          message: e.message,
+        }),
+      },
+      Err(err) => ProbeRunOutcome {
+        ok: false,
+        stdout: None,
+        stderr: None,
+        error: Some(IntrospectError {
+          code: "SpawnError".to_string(),
+          message: err.to_string(),
+        }),
+      },
+    }
+  })
 }
 
 pub fn introspect_tool_with_runner<F>(
