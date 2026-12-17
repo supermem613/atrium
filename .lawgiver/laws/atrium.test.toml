@@ -1,0 +1,65 @@
+schema_version = 1
+min_precision = 1.0
+min_recall = 1.0
+
+[[case]]
+name = "extension-dist-import-fails"
+law = "atrium/no-dist-import-in-extension"
+file = "extension/atrium.mjs"
+expect = "fail"
+code = '''
+import { x } from "../dist/cli.js";
+'''
+
+[[case]]
+name = "extension-self-contained-passes"
+law = "atrium/no-dist-import-in-extension"
+file = "extension/atrium.mjs"
+expect = "pass"
+code = '''
+import path from "node:path";
+'''
+
+[[case]]
+name = "mcp-unwrap-fails"
+law = "atrium/no-unwrap-in-mcp-server"
+file = "crates/atrium-cli/src/mcp/server.rs"
+expect = "fail"
+code = '''
+fn handle(v: Option<i32>) -> i32 {
+    v.unwrap()
+}
+'''
+
+[[case]]
+name = "mcp-unwrap-or-else-passes"
+law = "atrium/no-unwrap-in-mcp-server"
+file = "crates/atrium-cli/src/mcp/server.rs"
+expect = "pass"
+code = '''
+fn handle(v: Option<i32>) -> i32 {
+    v.unwrap_or(0)
+}
+'''
+
+[[case]]
+name = "direct-shell-literal-fails"
+law = "atrium/no-direct-shell-command"
+file = "crates/atrium-cli/src/commands/doctor.rs"
+expect = "fail"
+code = '''
+fn bad() -> &'static str {
+    "cmd.exe"
+}
+'''
+
+[[case]]
+name = "direct-shell-literal-in-runner-passes"
+law = "atrium/no-direct-shell-command"
+file = "crates/atrium-core/src/runner.rs"
+expect = "pass"
+code = '''
+fn ok() -> &'static str {
+    "cmd.exe"
+}
+'''

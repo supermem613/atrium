@@ -1,0 +1,38 @@
+@schema 1
+
+@law atrium/no-dist-import-in-extension
+@severity error
+@message "Extension shim must remain self-contained without importing legacy dist/ or src/ artifacts."
+@fix "Keep extension/atrium.mjs self-contained with zero ../dist/ or ../src/ references."
+@lang any
+
+violation(File, Line, Col, Val) :-
+    string_lit(File, Line, Col, Val),
+    contains(File, "extension/"),
+    matches(Val, "(\\.\\./dist/|\\.\\./src/)").
+
+@law atrium/no-unwrap-in-mcp-server
+@severity error
+@message "Avoid .unwrap() in MCP server handlers so malformed frames cannot panic stdio."
+@fix "Handle errors explicitly with match, ?, or unwrap_or_else."
+@lang rust
+
+violation(File, Line, Col, Method) :-
+    method_call(File, Line, Col, Method, _, false),
+    contains(File, "crates/atrium-cli/src/mcp/"),
+    Method == "unwrap".
+
+@law atrium/no-direct-shell-command
+@severity error
+@message "Shell command literals must not be spawned directly outside the canonical runner."
+@fix "Invoke the target executable directly via atrium_core::runner with an args vector."
+@lang rust
+
+violation(File, Line, Col, Val) :-
+    string_lit(File, Line, Col, Val),
+    contains(File, "crates/"),
+    !contains(File, "crates/atrium-core/src/runner.rs"),
+    !contains(File, "crates/atrium-core/src/shells.rs"),
+    !contains(File, "crates/atrium-cli/src/mcp/instructions.rs"),
+    !contains(File, "tests/"),
+    matches(Val, "^(cmd\\.exe|powershell\\.exe|pwsh\\.exe|/bin/sh|/bin/bash|/bin/zsh)$").

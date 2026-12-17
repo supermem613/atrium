@@ -1,0 +1,10 @@
+@schema 1
+
+@law core/no-import-cycles
+@severity error
+@message "Circular import detected between modules."
+@fix "Break the cycle by extracting shared types into a lower-level module."
+@lang any
+
+violation(File, 1, 1, Peer) :-
+    import_cycle(File, Peer).

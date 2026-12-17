@@ -1,0 +1,3 @@
+# Lawgiver repository configuration.
+# Active laws live in .lawgiver/laws/*.dl.
+exclude = ["target/**", "node_modules/**", "dist/**", "build/**", ".git/**"]

@@ -1,0 +1,13 @@
+laws = ["core.dl"]
+
+[[case]]
+name = "allows acyclic typescript imports"
+law = "core/no-import-cycles"
+files = { "src/a.ts" = "import { b } from './b'; export const a = b;", "src/b.ts" = "export const b = 1;" }
+expect = "pass"
+
+[[case]]
+name = "flags two-file typescript import cycle"
+law = "core/no-import-cycles"
+files = { "src/a.ts" = "import { b } from './b'; export const a = b;", "src/b.ts" = "import { a } from './a'; export const b = a;" }
+expect = "fail"

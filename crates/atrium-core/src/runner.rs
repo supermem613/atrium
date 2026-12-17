@@ -594,7 +594,11 @@ fn spawn_once(
   let mut cmd = Command::new(&prepared.command);
   cmd
     .args(&prepared.args)
-    .stdin(Stdio::piped())
+    .stdin(if stdin.is_some() {
+      Stdio::piped()
+    } else {
+      Stdio::null()
+    })
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
 
@@ -613,16 +617,7 @@ fn spawn_once(
 
   #[cfg(unix)]
   {
-    use std::os::unix::process::CommandExt;
-    // Start child in its own process group so tree termination kills descendants.
-    unsafe {
-      cmd.pre_exec(|| {
-        if setpgid(0, 0) != 0 {
-          return Err(std::io::Error::last_os_error());
-        }
-        Ok(())
-      });
-    }
+    crate::platform_ffi::configure_unix_process_group(&mut cmd);
   }
 
   let mut child: Child = match cmd.spawn() {
@@ -648,20 +643,20 @@ fn spawn_once(
   let child_stdout = child.stdout.take();
   let child_stderr = child.stderr.take();
 
-  // Stream stdin on a dedicated thread when non-empty to prevent pipe deadlocks.
-  let stdin_owned = stdin.map(str::to_owned);
-  let stdin_thread = thread::spawn(move || -> Option<String> {
-    let mut writer = child_stdin?;
-    if let Some(data) = stdin_owned {
-      if let Err(err) = writer.write_all(data.as_bytes()) {
+  // Stream stdin on a dedicated thread only when stdin is provided to prevent pipe deadlocks.
+  let stdin_thread = stdin.map(|data| {
+    let stdin_owned = data.to_owned();
+    thread::spawn(move || -> Option<String> {
+      let mut writer = child_stdin?;
+      if let Err(err) = writer.write_all(stdin_owned.as_bytes()) {
         if err.kind() != std::io::ErrorKind::BrokenPipe {
           return Some(err.to_string());
         }
       }
       let _ = writer.flush();
-    }
-    drop(writer);
-    None
+      drop(writer);
+      None
+    })
   });
 
   let state_out = Arc::clone(state);
@@ -706,17 +701,19 @@ fn spawn_once(
     out
   });
 
-  // Watch for exit, timeout, or cancellation without spinning hot.
+  // Watch for exit, timeout, or cancellation without spinning or coarse Windows sleep ticks.
   let deadline = Instant::now() + Duration::from_millis(timeout_ms);
   let mut timed_out = false;
   let mut cancelled = false;
   let mut killed_once = false;
+  #[cfg(not(windows))]
   let mut poll_sleep = Duration::from_millis(1);
 
   let status = loop {
     match child.try_wait() {
       Ok(Some(exit_status)) => break Some(exit_status),
       Ok(None) => {
+        let now = Instant::now();
         if state.cancel_requested.load(Ordering::Acquire) {
           cancelled = true;
           if !killed_once {
@@ -724,7 +721,7 @@ fn spawn_once(
             terminate_owned_process_tree(child_pid);
             let _ = child.kill();
           }
-        } else if Instant::now() >= deadline {
+        } else if now >= deadline {
           timed_out = true;
           if !killed_once {
             killed_once = true;
@@ -732,16 +729,33 @@ fn spawn_once(
             let _ = child.kill();
           }
         }
-        thread::sleep(poll_sleep);
-        if poll_sleep < Duration::from_millis(10) {
-          poll_sleep = (poll_sleep * 2).min(Duration::from_millis(10));
+        #[cfg(windows)]
+        {
+          // Wait directly on the Win32 process handle so exit wakes immediately (~0.01ms)
+          // instead of waiting for a 15.6ms thread::sleep timer tick.
+          let remaining_ms = if killed_once {
+            50u32
+          } else {
+            deadline
+              .saturating_duration_since(now)
+              .as_millis()
+              .clamp(1, 200) as u32
+          };
+          crate::platform_ffi::wait_for_windows_child_handle(&child, remaining_ms);
+        }
+        #[cfg(not(windows))]
+        {
+          thread::sleep(poll_sleep);
+          if poll_sleep < Duration::from_millis(10) {
+            poll_sleep = (poll_sleep * 2).min(Duration::from_millis(10));
+          }
         }
       }
       Err(_) => break None,
     }
   };
 
-  let stdin_error = stdin_thread.join().ok().flatten();
+  let stdin_error = stdin_thread.and_then(|handle| handle.join().ok().flatten());
   let stdout = stdout_thread.join().unwrap_or_default();
   let stderr = stderr_thread.join().unwrap_or_default();
 
@@ -1077,62 +1091,16 @@ pub fn terminate_owned_process_tree(pid: u32) {
 
   #[cfg(unix)]
   {
-    let pgid = -(pid as i32);
-    unsafe {
-      let _ = kill(pgid, 15); // SIGTERM
-    }
+    crate::platform_ffi::signal_unix_process_group(pid, 15); // SIGTERM
     thread::sleep(Duration::from_millis(250));
     if is_process_alive(pid) {
-      unsafe {
-        let _ = kill(pgid, 9); // SIGKILL
-      }
+      crate::platform_ffi::signal_unix_process_group(pid, 9); // SIGKILL
     }
   }
 }
 
 pub fn is_process_alive(pid: u32) -> bool {
-  if pid == 0 {
-    return false;
-  }
-  #[cfg(windows)]
-  {
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    const STILL_ACTIVE: u32 = 259;
-
-    unsafe extern "system" {
-      fn OpenProcess(access: u32, inherit_handle: i32, process_id: u32) -> isize;
-      fn GetExitCodeProcess(process: isize, exit_code: *mut u32) -> i32;
-      fn CloseHandle(handle: isize) -> i32;
-    }
-
-    unsafe {
-      let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-      if handle == 0 {
-        return false;
-      }
-      let mut exit_code: u32 = 0;
-      let ok = GetExitCodeProcess(handle, &mut exit_code);
-      let _ = CloseHandle(handle);
-      ok != 0 && exit_code == STILL_ACTIVE
-    }
-  }
-
-  #[cfg(unix)]
-  {
-    unsafe {
-      if kill(pid as i32, 0) == 0 {
-        return true;
-      }
-      // EPERM (1) means the process exists even though we cannot signal it.
-      std::io::Error::last_os_error().raw_os_error() == Some(1)
-    }
-  }
-}
-
-#[cfg(unix)]
-unsafe extern "C" {
-  fn kill(pid: i32, sig: i32) -> i32;
-  fn setpgid(pid: i32, pgid: i32) -> i32;
+  crate::platform_ffi::is_process_alive(pid)
 }
 
 fn resolve_arg_values(args: &[ArgValue], cwd: Option<&str>) -> std::io::Result<Vec<String>> {
