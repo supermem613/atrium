@@ -7,7 +7,8 @@ test-results/
 package-lock.json
 .github/plugin/mcp.json
 
-# Native addon (atrium-search) build artifacts
+# Rust workspace build artifacts
+target/
 crates/atrium-search/target/
 crates/atrium-search/*.node
 crates/atrium-search/index.js

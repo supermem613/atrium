@@ -1,0 +1,16 @@
+[package]
+name = "atrium-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Standalone native Rust binary for Atrium CLI and MCP stdio server."
+publish = false
+
+[[bin]]
+name = "atrium"
+path = "src/main.rs"
+
+[dependencies]
+atrium-core = { path = "../atrium-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -1,0 +1,18 @@
+[package]
+name = "atrium-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Core Rust engines for Atrium (parallel search, file reading, executable runner, introspection, background operations)."
+publish = false
+
+[dependencies]
+ignore = "0.4"
+grep-regex = "0.1"
+grep-searcher = "0.1"
+memchr = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+sha2 = "0.10"
