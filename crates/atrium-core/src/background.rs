@@ -195,6 +195,130 @@ pub fn run_executable_with_handoff(
   Ok(RunOrBackgroundResult::Background(Box::new(handle)))
 }
 
+/// Runs a search closure with the same fixed request-safe handoff budget as `run`.
+/// Fast searches (< budget) complete inline with zero disk I/O. Long searches hand off
+/// to a durable `operationId` + `result.json` compatible with `operation-wait`.
+pub fn run_search_with_handoff<F>(request_safe_budget_ms: u64, task: F) -> Value
+where
+  F: FnOnce() -> Value + Send + 'static,
+{
+  let started_at = now_iso8601_utc();
+  let pair: Arc<(Mutex<Option<Value>>, Condvar)> = Arc::new((Mutex::new(None), Condvar::new()));
+  let result_path_slot: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
+
+  let bg_pair = Arc::clone(&pair);
+  let bg_slot = Arc::clone(&result_path_slot);
+  let bg_started_at = started_at.clone();
+
+  thread::spawn(move || {
+    let value = task();
+    let completed_at = now_iso8601_utc();
+
+    let adopted = bg_slot.lock().ok().and_then(|g| g.clone());
+    if let Some((operation_id, result_path)) = adopted {
+      let ok = value.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
+      let status = if ok { "completed" } else { "failed" };
+      let snapshot = BackgroundRunSnapshot {
+        ok,
+        status: status.to_string(),
+        operation_id,
+        result_path: result_path.clone(),
+        started_at: bg_started_at,
+        completed_at: Some(completed_at),
+        owner_pid: Some(std::process::id()),
+        child_pid: None,
+        result: Some(value.clone()),
+        error: None,
+        next_check: None,
+        message: None,
+        stdout: None,
+        stderr: None,
+        stdout_bytes: None,
+        stderr_bytes: None,
+      };
+      let _ = persist_snapshot_at_path(&result_path, &snapshot);
+    }
+
+    let (lock, cvar) = &*bg_pair;
+    if let Ok(mut guard) = lock.lock() {
+      *guard = Some(value);
+      cvar.notify_all();
+    }
+  });
+
+  let (lock, cvar) = &*pair;
+  let deadline = Instant::now() + Duration::from_millis(request_safe_budget_ms);
+  let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+  while guard.is_none() {
+    let now = Instant::now();
+    if now >= deadline {
+      break;
+    }
+    let (next, timeout) = cvar
+      .wait_timeout(guard, deadline - now)
+      .unwrap_or_else(|e| e.into_inner());
+    guard = next;
+    if timeout.timed_out() {
+      break;
+    }
+  }
+  if let Some(done) = guard.take() {
+    return done;
+  }
+
+  let operation_id = create_operation_id();
+  let dir = atrium_temp_dir(&["background-runs", &operation_id]);
+  let _ = fs::create_dir_all(&dir);
+  let result_path = dir.join("result.json").to_string_lossy().into_owned();
+  if let Ok(mut slot) = result_path_slot.lock() {
+    *slot = Some((operation_id.clone(), result_path.clone()));
+  }
+  let initial_snapshot = BackgroundRunSnapshot {
+    ok: true,
+    status: "running".to_string(),
+    operation_id: operation_id.clone(),
+    result_path: result_path.clone(),
+    started_at: started_at.clone(),
+    completed_at: None,
+    owner_pid: Some(std::process::id()),
+    child_pid: None,
+    result: None,
+    error: None,
+    next_check: Some(OperationNextCheck {
+      tool: "operation-wait".to_string(),
+      arguments: OperationNextCheckArgs {
+        operation_id: operation_id.clone(),
+      },
+      call_in_ms: 0,
+    }),
+    message: Some("Search is still running in the background. Call operation-wait with this operationId until terminal.".to_string()),
+    stdout: None,
+    stderr: None,
+    stdout_bytes: None,
+    stderr_bytes: None,
+  };
+  let _ = persist_snapshot_at_path(&result_path, &initial_snapshot);
+  drop(guard);
+
+  let handle = BackgroundRunHandle {
+    ok: true,
+    status: "running".to_string(),
+    operation_id: operation_id.clone(),
+    result_path,
+    started_at,
+    child_pid: None,
+    next_check: OperationNextCheck {
+      tool: "operation-wait".to_string(),
+      arguments: OperationNextCheckArgs { operation_id },
+      call_in_ms: 0,
+    },
+    message: "Search is still running in the background. Call operation-wait with this operationId until terminal.".to_string(),
+    stdout_bytes: None,
+    stderr_bytes: None,
+  };
+  serde_json::to_value(handle).unwrap_or_else(|_| serde_json::json!({ "ok": false }))
+}
+
 pub fn adopt_background_run(running: RunningExecutable) -> std::io::Result<BackgroundRunHandle> {
   let operation_id = create_operation_id();
   let dir = atrium_temp_dir(&["background-runs", &operation_id]);

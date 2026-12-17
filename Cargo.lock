@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "atrium-cli"
-version = "2.17.1"
+version = "3.0.0"
 dependencies = [
  "atrium-core",
  "serde",
@@ -22,7 +22,7 @@ dependencies = [
 
 [[package]]
 name = "atrium-core"
-version = "2.17.1"
+version = "3.0.0"
 dependencies = [
  "grep-regex",
  "grep-searcher",

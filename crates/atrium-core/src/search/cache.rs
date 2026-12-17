@@ -1,0 +1,984 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::{Instant, UNIX_EPOCH};
+
+use grep_regex::RegexMatcherBuilder;
+use grep_searcher::sinks::UTF8;
+use grep_searcher::SearcherBuilder;
+use ignore::overrides::OverrideBuilder;
+use memchr::memmem;
+
+use crate::search::common::{
+  adaptive_walk_threads, build_overrides, normalize_glob_separators, relative_display,
+  safe_walk_root,
+};
+use crate::search::content::{
+  search_content, ContentMatch, ContentSearchOptions, ContentSearchOutcome,
+};
+use crate::search::files::{search_files, FilesSearchOptions, FilesSearchOutcome};
+use crate::search::lanes::classify_lane;
+use crate::search::SearchMetrics;
+
+const MAX_CACHED_ROOTS: usize = 8;
+const MAX_CACHED_FILES_PER_ROOT: usize = 25_000;
+const MAX_CACHED_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_TOTAL_CACHE_BYTES: usize = 128 * 1024 * 1024;
+
+#[derive(Clone)]
+struct CachedFileEntry {
+  rel_path: String,
+  abs_path: PathBuf,
+  lane: u8,
+  size: u64,
+  mtime_nanos: u128,
+  content: Option<Arc<Vec<u8>>>,
+}
+
+#[derive(Clone)]
+struct CachedTree {
+  root: PathBuf,
+  all: bool,
+  base_excludes: Vec<String>,
+  files: Vec<CachedFileEntry>,
+  dirs: Vec<PathBuf>,
+  ignore_files: Vec<(PathBuf, u64, u128)>,
+  total_bytes: usize,
+}
+
+#[derive(Hash, PartialEq, Eq, Clone)]
+struct TreeCacheKey {
+  root: PathBuf,
+  all: bool,
+  base_excludes: Vec<String>,
+}
+
+struct SessionSearchCache {
+  trees: HashMap<TreeCacheKey, Arc<CachedTree>>,
+  order: VecDeque<TreeCacheKey>,
+  total_bytes: usize,
+}
+
+impl SessionSearchCache {
+  fn new() -> Self {
+    Self {
+      trees: HashMap::with_capacity(MAX_CACHED_ROOTS),
+      order: VecDeque::with_capacity(MAX_CACHED_ROOTS),
+      total_bytes: 0,
+    }
+  }
+
+  fn get(&self, key: &TreeCacheKey) -> Option<Arc<CachedTree>> {
+    self.trees.get(key).cloned()
+  }
+
+  fn put(&mut self, key: TreeCacheKey, tree: Arc<CachedTree>) {
+    if let Some(old) = self.trees.remove(&key) {
+      self.total_bytes = self.total_bytes.saturating_sub(old.total_bytes);
+      self.order.retain(|k| k != &key);
+    }
+    while self.trees.len() >= MAX_CACHED_ROOTS
+      || (self.total_bytes + tree.total_bytes > MAX_TOTAL_CACHE_BYTES && !self.order.is_empty())
+    {
+      if let Some(oldest) = self.order.pop_front() {
+        if let Some(removed) = self.trees.remove(&oldest) {
+          self.total_bytes = self.total_bytes.saturating_sub(removed.total_bytes);
+        }
+      } else {
+        break;
+      }
+    }
+    self.total_bytes += tree.total_bytes;
+    self.order.push_back(key.clone());
+    self.trees.insert(key, tree);
+  }
+}
+
+fn global_search_cache() -> &'static Mutex<SessionSearchCache> {
+  static CACHE: OnceLock<Mutex<SessionSearchCache>> = OnceLock::new();
+  CACHE.get_or_init(|| Mutex::new(SessionSearchCache::new()))
+}
+
+pub fn clear_session_search_cache() {
+  if let Ok(mut cache) = global_search_cache().lock() {
+    cache.trees.clear();
+    cache.order.clear();
+    cache.total_bytes = 0;
+  }
+}
+
+/// High-speed freshness-exact cached content search.
+///
+/// Revalidates every directory via parallel `fs::read_dir` (on Windows, `WIN32_FIND_DATAW`
+/// returns `(size, mtime)` with zero per-file `OpenFile` syscalls or AV re-scans), re-reads
+/// any modified files immediately, rebuilds on structural/ignore changes, and scans cached
+/// buffers across threads with SIMD `memchr::memmem` / `grep_regex`.
+pub fn search_content_cached(
+  options: &ContentSearchOptions,
+  base_excludes: &[String],
+) -> Result<ContentSearchOutcome, String> {
+  if options.root_is_file
+    || options.timeout_ms == Some(0)
+    || options.type_defs.is_some()
+    || options.type_select.is_some()
+    || options.type_negate.is_some()
+  {
+    return search_content(options);
+  }
+
+  let meta = match fs::metadata(&options.root) {
+    Ok(m) => m,
+    Err(_) => return search_content(options),
+  };
+  if !meta.is_dir() {
+    return search_content(options);
+  }
+
+  let canonical_root = fs::canonicalize(&options.root).unwrap_or_else(|_| options.root.clone());
+  let globs = normalize_glob_separators(&options.globs);
+  if safe_walk_root(&canonical_root, &globs) != canonical_root {
+    return search_content(options);
+  }
+
+  let key = TreeCacheKey {
+    root: canonical_root.clone(),
+    all: options.all,
+    base_excludes: base_excludes.to_vec(),
+  };
+
+  let existing = global_search_cache()
+    .lock()
+    .ok()
+    .and_then(|cache| cache.get(&key));
+
+  let start = Instant::now();
+  let tree = match obtain_fresh_tree(existing, key, &canonical_root, options.all, base_excludes) {
+    Some(tree) => tree,
+    None => return search_content(options),
+  };
+
+  scan_cached_tree_content(&tree, options, start)
+}
+
+/// High-speed freshness-exact cached file discovery.
+pub fn search_files_cached(
+  options: &FilesSearchOptions,
+  base_excludes: &[String],
+) -> Result<FilesSearchOutcome, String> {
+  if options.root_is_file || options.timeout_ms == Some(0) {
+    return search_files(options);
+  }
+
+  let meta = match fs::metadata(&options.root) {
+    Ok(m) => m,
+    Err(_) => return search_files(options),
+  };
+  if !meta.is_dir() {
+    return search_files(options);
+  }
+
+  let canonical_root = fs::canonicalize(&options.root).unwrap_or_else(|_| options.root.clone());
+  let globs = normalize_glob_separators(&options.globs);
+  if safe_walk_root(&canonical_root, &globs) != canonical_root {
+    return search_files(options);
+  }
+
+  let key = TreeCacheKey {
+    root: canonical_root.clone(),
+    all: options.all,
+    base_excludes: base_excludes.to_vec(),
+  };
+
+  let existing = global_search_cache()
+    .lock()
+    .ok()
+    .and_then(|cache| cache.get(&key));
+
+  let start = Instant::now();
+  let tree = match obtain_fresh_tree(existing, key, &canonical_root, options.all, base_excludes) {
+    Some(tree) => tree,
+    None => return search_files(options),
+  };
+
+  scan_cached_tree_files(&tree, options, start)
+}
+
+fn obtain_fresh_tree(
+  existing: Option<Arc<CachedTree>>,
+  key: TreeCacheKey,
+  canonical_root: &Path,
+  all: bool,
+  base_excludes: &[String],
+) -> Option<Arc<CachedTree>> {
+  match existing {
+    Some(cached) => match revalidate_cached_tree(&cached) {
+      RevalidateOutcome::Fresh(same) => Some(same),
+      RevalidateOutcome::Updated(updated) => {
+        if let Ok(mut cache) = global_search_cache().lock() {
+          cache.put(key, Arc::clone(&updated));
+        }
+        Some(updated)
+      }
+      RevalidateOutcome::NeedsRebuild => {
+        let rebuilt = build_cached_tree_parallel(canonical_root, all, base_excludes)?;
+        if let Ok(mut cache) = global_search_cache().lock() {
+          cache.put(key, Arc::clone(&rebuilt));
+        }
+        Some(rebuilt)
+      }
+    },
+    None => {
+      let built = build_cached_tree_parallel(canonical_root, all, base_excludes)?;
+      if let Ok(mut cache) = global_search_cache().lock() {
+        cache.put(key, Arc::clone(&built));
+      }
+      Some(built)
+    }
+  }
+}
+
+enum RevalidateOutcome {
+  Fresh(Arc<CachedTree>),
+  Updated(Arc<CachedTree>),
+  NeedsRebuild,
+}
+
+fn build_cached_tree_parallel(
+  canonical_root: &Path,
+  all: bool,
+  base_excludes: &[String],
+) -> Option<Arc<CachedTree>> {
+  let mut overrides = OverrideBuilder::new(canonical_root);
+  for exclude in base_excludes {
+    let normalized = if exclude.starts_with('!') {
+      exclude.clone()
+    } else {
+      format!("!{exclude}")
+    };
+    overrides.add(&normalized).ok()?;
+  }
+  let built_overrides = overrides.build().ok()?;
+
+  let mut builder = ignore::WalkBuilder::new(canonical_root);
+  builder
+    .hidden(!all)
+    .ignore(!all)
+    .git_ignore(!all)
+    .git_global(!all)
+    .git_exclude(!all)
+    .parents(!all)
+    .require_git(false)
+    .overrides(built_overrides)
+    .threads(adaptive_walk_threads(canonical_root));
+
+  let shared_files = Arc::new(Mutex::new(Vec::<CachedFileEntry>::new()));
+  let shared_dirs = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+  let shared_ignores = Arc::new(Mutex::new(Vec::<(PathBuf, u64, u128)>::new()));
+  let shared_bytes = Arc::new(AtomicUsize::new(0));
+  let shared_count = Arc::new(AtomicUsize::new(0));
+  let overflowed = Arc::new(AtomicBool::new(false));
+
+  builder.build_parallel().run(|| {
+    let shared_files = Arc::clone(&shared_files);
+    let shared_dirs = Arc::clone(&shared_dirs);
+    let shared_ignores = Arc::clone(&shared_ignores);
+    let shared_bytes = Arc::clone(&shared_bytes);
+    let shared_count = Arc::clone(&shared_count);
+    let overflowed = Arc::clone(&overflowed);
+    let walk_root = canonical_root.to_path_buf();
+
+    struct ThreadFlusher {
+      files: Vec<CachedFileEntry>,
+      dirs: Vec<PathBuf>,
+      ignores: Vec<(PathBuf, u64, u128)>,
+      shared_files: Arc<Mutex<Vec<CachedFileEntry>>>,
+      shared_dirs: Arc<Mutex<Vec<PathBuf>>>,
+      shared_ignores: Arc<Mutex<Vec<(PathBuf, u64, u128)>>>,
+    }
+
+    impl Drop for ThreadFlusher {
+      fn drop(&mut self) {
+        if !self.files.is_empty() {
+          if let Ok(mut guard) = self.shared_files.lock() {
+            guard.append(&mut self.files);
+          }
+        }
+        if !self.dirs.is_empty() {
+          if let Ok(mut guard) = self.shared_dirs.lock() {
+            guard.append(&mut self.dirs);
+          }
+        }
+        if !self.ignores.is_empty() {
+          if let Ok(mut guard) = self.shared_ignores.lock() {
+            guard.append(&mut self.ignores);
+          }
+        }
+      }
+    }
+
+    let mut flusher = ThreadFlusher {
+      files: Vec::new(),
+      dirs: Vec::new(),
+      ignores: Vec::new(),
+      shared_files,
+      shared_dirs,
+      shared_ignores,
+    };
+
+    Box::new(move |entry_res| {
+      if overflowed.load(Ordering::Relaxed) {
+        return ignore::WalkState::Quit;
+      }
+      let Ok(entry) = entry_res else {
+        return ignore::WalkState::Continue;
+      };
+      let Some(ft) = entry.file_type() else {
+        return ignore::WalkState::Continue;
+      };
+      let path = entry.path().to_path_buf();
+      if ft.is_dir() {
+        if !all {
+          for name in [".gitignore", ".ignore"] {
+            let ign = path.join(name);
+            if let Ok(m) = fs::metadata(&ign) {
+              flusher.ignores.push((ign, m.len(), mtime_nanos(&m)));
+            }
+          }
+        }
+        flusher.dirs.push(path);
+        return ignore::WalkState::Continue;
+      }
+      if !ft.is_file() {
+        return ignore::WalkState::Continue;
+      }
+
+      let count = shared_count.fetch_add(1, Ordering::Relaxed) + 1;
+      if count > MAX_CACHED_FILES_PER_ROOT {
+        overflowed.store(true, Ordering::Relaxed);
+        return ignore::WalkState::Quit;
+      }
+
+      let Ok(meta) = entry.metadata() else {
+        return ignore::WalkState::Continue;
+      };
+      let size = meta.len();
+      let mtime = mtime_nanos(&meta);
+      let rel_path = relative_display(&walk_root, &path);
+      let lane = classify_lane(&path);
+
+      let content = if size <= MAX_CACHED_FILE_BYTES {
+        match fs::read(&path) {
+          Ok(raw) if memchr::memchr(0, &raw).is_none() => {
+            let new_total = shared_bytes.fetch_add(raw.len(), Ordering::Relaxed) + raw.len();
+            if new_total > MAX_TOTAL_CACHE_BYTES {
+              overflowed.store(true, Ordering::Relaxed);
+              return ignore::WalkState::Quit;
+            }
+            Some(Arc::new(raw))
+          }
+          _ => None,
+        }
+      } else {
+        None
+      };
+
+      flusher.files.push(CachedFileEntry {
+        rel_path,
+        abs_path: path,
+        lane,
+        size,
+        mtime_nanos: mtime,
+        content,
+      });
+
+      ignore::WalkState::Continue
+    })
+  });
+
+  if overflowed.load(Ordering::Acquire) {
+    return None;
+  }
+
+  let mut files = Arc::try_unwrap(shared_files).ok()?.into_inner().ok()?;
+  files.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
+  let dirs = Arc::try_unwrap(shared_dirs).ok()?.into_inner().ok()?;
+  let ignore_files = Arc::try_unwrap(shared_ignores).ok()?.into_inner().ok()?;
+  let total_bytes = shared_bytes.load(Ordering::Acquire);
+
+  Some(Arc::new(CachedTree {
+    root: canonical_root.to_path_buf(),
+    all,
+    base_excludes: base_excludes.to_vec(),
+    files,
+    dirs,
+    ignore_files,
+    total_bytes,
+  }))
+}
+
+type DirRevalidateChunk = Result<(usize, Vec<(usize, u64, u128)>), ()>;
+
+fn revalidate_cached_tree(tree: &Arc<CachedTree>) -> RevalidateOutcome {
+  if !tree.all {
+    for (ign_path, expected_size, expected_mtime) in &tree.ignore_files {
+      match fs::metadata(ign_path) {
+        Ok(m) if m.len() == *expected_size && mtime_nanos(&m) == *expected_mtime => {}
+        _ => return RevalidateOutcome::NeedsRebuild,
+      }
+    }
+  }
+
+  let known_dirs: HashSet<&PathBuf> = tree.dirs.iter().collect();
+  let known_files: HashMap<&PathBuf, usize> = tree
+    .files
+    .iter()
+    .enumerate()
+    .map(|(i, f)| (&f.abs_path, i))
+    .collect();
+
+  let num_dirs = tree.dirs.len();
+  let worker_count = thread::available_parallelism()
+    .map(|n| n.get())
+    .unwrap_or(4)
+    .clamp(1, 8)
+    .min(num_dirs.max(1));
+
+  let chunk_size = num_dirs.div_ceil(worker_count);
+  let mut needs_rebuild = false;
+  let mut modified_indices: Vec<(usize, u64, u128)> = Vec::new();
+  let mut seen_count = 0usize;
+
+  let results: Vec<DirRevalidateChunk> = thread::scope(|scope| {
+    let mut handles = Vec::with_capacity(worker_count);
+    for dir_chunk in tree.dirs.chunks(chunk_size.max(1)) {
+      let known_dirs = &known_dirs;
+      let known_files = &known_files;
+      let all = tree.all;
+      let files_ref = &tree.files;
+
+      handles.push(scope.spawn(move || -> DirRevalidateChunk {
+        let mut local_seen = 0usize;
+        let mut local_modified = Vec::new();
+
+        for dir in dir_chunk {
+          let read_dir = fs::read_dir(dir).map_err(|_| ())?;
+          for entry_res in read_dir {
+            let entry = entry_res.map_err(|_| ())?;
+            let path = entry.path();
+            let ft = entry.file_type().map_err(|_| ())?;
+
+            if ft.is_dir() {
+              if !known_dirs.contains(&path) {
+                if all {
+                  return Err(());
+                }
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if !matches!(
+                  name_str.as_ref(),
+                  ".git"
+                    | ".sd"
+                    | "node_modules"
+                    | ".copilot"
+                    | "dist"
+                    | "build"
+                    | ".next"
+                    | "coverage"
+                    | ".cache"
+                    | "target"
+                ) && !name_str.starts_with('.')
+                {
+                  return Err(());
+                }
+              }
+              continue;
+            }
+
+            if !ft.is_file() {
+              continue;
+            }
+
+            if let Some(&idx) = known_files.get(&path) {
+              local_seen += 1;
+              let meta = entry.metadata().map_err(|_| ())?;
+              let sz = meta.len();
+              let mt = mtime_nanos(&meta);
+              let prev = &files_ref[idx];
+              if prev.size != sz || prev.mtime_nanos != mt {
+                local_modified.push((idx, sz, mt));
+              }
+            } else {
+              let name = entry.file_name();
+              let name_str = name.to_string_lossy();
+              if all || !name_str.starts_with('.') {
+                return Err(());
+              }
+            }
+          }
+        }
+
+        Ok((local_seen, local_modified))
+      }));
+    }
+
+    handles
+      .into_iter()
+      .map(|h| h.join().unwrap_or(Err(())))
+      .collect()
+  });
+
+  for res in results {
+    match res {
+      Ok((count, mods)) => {
+        seen_count += count;
+        modified_indices.extend(mods);
+      }
+      Err(()) => {
+        needs_rebuild = true;
+        break;
+      }
+    }
+  }
+
+  if needs_rebuild || seen_count != tree.files.len() {
+    return RevalidateOutcome::NeedsRebuild;
+  }
+
+  if modified_indices.is_empty() {
+    return RevalidateOutcome::Fresh(Arc::clone(tree));
+  }
+
+  let mut updated_files = tree.files.clone();
+  let mut total_bytes = tree.total_bytes;
+  for (idx, sz, mt) in modified_indices {
+    let entry = &mut updated_files[idx];
+    if let Some(old) = &entry.content {
+      total_bytes = total_bytes.saturating_sub(old.len());
+    }
+    entry.size = sz;
+    entry.mtime_nanos = mt;
+    entry.content = if sz <= MAX_CACHED_FILE_BYTES {
+      match fs::read(&entry.abs_path) {
+        Ok(raw) if memchr::memchr(0, &raw).is_none() => {
+          total_bytes += raw.len();
+          Some(Arc::new(raw))
+        }
+        _ => None,
+      }
+    } else {
+      None
+    };
+  }
+
+  RevalidateOutcome::Updated(Arc::new(CachedTree {
+    root: tree.root.clone(),
+    all: tree.all,
+    base_excludes: tree.base_excludes.clone(),
+    files: updated_files,
+    dirs: tree.dirs.clone(),
+    ignore_files: tree.ignore_files.clone(),
+    total_bytes,
+  }))
+}
+
+fn scan_cached_tree_files(
+  tree: &CachedTree,
+  options: &FilesSearchOptions,
+  start: Instant,
+) -> Result<FilesSearchOutcome, String> {
+  let globs = normalize_glob_separators(&options.globs);
+  let excludes = normalize_glob_separators(&options.excludes);
+  let has_globs = globs.as_ref().is_some_and(|g| !g.is_empty());
+  let overrides = if has_globs || excludes.as_ref().is_some_and(|e| !e.is_empty()) {
+    Some(build_overrides(&tree.root, &globs, &excludes)?)
+  } else {
+    None
+  };
+
+  let max = options.max.unwrap_or(usize::MAX);
+  let mut paths = Vec::new();
+  let mut truncated = false;
+
+  for file in &tree.files {
+    if let Some(ov) = &overrides {
+      let m = ov.matched(&file.rel_path, false);
+      if m.is_ignore() || (has_globs && !m.is_whitelist()) {
+        continue;
+      }
+    }
+    if paths.len() >= max {
+      truncated = true;
+      break;
+    }
+    paths.push(file.rel_path.clone());
+  }
+
+  Ok(FilesSearchOutcome {
+    paths,
+    truncated,
+    timed_out: false,
+    metrics: if options.perf {
+      Some(SearchMetrics {
+        searches: 1,
+        child_run_ms: start.elapsed().as_secs_f64() * 1000.0,
+      })
+    } else {
+      None
+    },
+  })
+}
+
+fn scan_cached_tree_content(
+  tree: &CachedTree,
+  options: &ContentSearchOptions,
+  start: Instant,
+) -> Result<ContentSearchOutcome, String> {
+  let globs = normalize_glob_separators(&options.globs);
+  let excludes = normalize_glob_separators(&options.excludes);
+  let has_globs = globs.as_ref().is_some_and(|g| !g.is_empty());
+  let overrides = if has_globs || excludes.as_ref().is_some_and(|e| !e.is_empty()) {
+    Some(build_overrides(&tree.root, &globs, &excludes)?)
+  } else {
+    None
+  };
+
+  let max = options.max.unwrap_or(usize::MAX);
+  let deadline = options
+    .timeout_ms
+    .map(|ms| start + std::time::Duration::from_millis(ms));
+
+  let mut candidates: Vec<usize> = Vec::with_capacity(tree.files.len());
+  for (idx, file) in tree.files.iter().enumerate() {
+    if file.content.is_none() {
+      continue;
+    }
+    if let Some(ov) = &overrides {
+      let m = ov.matched(&file.rel_path, false);
+      if m.is_ignore() || (has_globs && !m.is_whitelist()) {
+        continue;
+      }
+    }
+    candidates.push(idx);
+  }
+
+  let regex_matcher = if options.regex {
+    let mut mb = RegexMatcherBuilder::new();
+    mb.line_terminator(Some(b'\n'));
+    Some(
+      mb.build(&options.query)
+        .map_err(|e| format!("invalid regex: {e}"))?,
+    )
+  } else {
+    None
+  };
+
+  if candidates.is_empty() {
+    return Ok(ContentSearchOutcome {
+      matches: Vec::new(),
+      truncated: false,
+      timed_out: false,
+      metrics: if options.perf {
+        Some(SearchMetrics {
+          searches: 1,
+          child_run_ms: start.elapsed().as_secs_f64() * 1000.0,
+        })
+      } else {
+        None
+      },
+    });
+  }
+
+  let needle_bytes = options.query.as_bytes();
+  let use_literal_simd =
+    !options.regex && !needle_bytes.is_empty() && !needle_bytes.contains(&b'\n');
+
+  let worker_count = if candidates.len() < 256 {
+    1
+  } else {
+    thread::available_parallelism()
+      .map(|n| n.get())
+      .unwrap_or(4)
+      .clamp(1, 8)
+  };
+  let chunk_size = candidates.len().div_ceil(worker_count);
+
+  let stop_flag = AtomicBool::new(false);
+  let timed_out_flag = AtomicBool::new(false);
+  let truncated_flag = AtomicBool::new(false);
+  let hit_counter = AtomicUsize::new(0);
+  let priority_lanes = options.priority_lanes;
+
+  let per_worker: Vec<Vec<(u8, ContentMatch)>> = thread::scope(|scope| {
+    let mut handles = Vec::with_capacity(worker_count);
+    for chunk in candidates.chunks(chunk_size.max(1)) {
+      let files_ref = &tree.files;
+      let regex_ref = regex_matcher.as_ref();
+      let stop_ref = &stop_flag;
+      let timed_out_ref = &timed_out_flag;
+      let truncated_ref = &truncated_flag;
+      let counter_ref = &hit_counter;
+
+      handles.push(scope.spawn(move || {
+        let mut out = Vec::new();
+        let finder = if use_literal_simd {
+          Some(memmem::Finder::new(needle_bytes))
+        } else {
+          None
+        };
+        let mut searcher = if regex_ref.is_some() || !use_literal_simd {
+          Some(
+            SearcherBuilder::new()
+              .binary_detection(grep_searcher::BinaryDetection::quit(b'\x00'))
+              .line_number(true)
+              .build(),
+          )
+        } else {
+          None
+        };
+        let fallback_literal_matcher = if !options.regex && !use_literal_simd {
+          let mut mb = RegexMatcherBuilder::new();
+          mb.fixed_strings(true);
+          mb.line_terminator(Some(b'\n'));
+          mb.build(&options.query).ok()
+        } else {
+          None
+        };
+
+        for (tick, &file_idx) in chunk.iter().enumerate() {
+          if stop_ref.load(Ordering::Relaxed) {
+            break;
+          }
+          if tick.is_multiple_of(64) {
+            if let Some(dl) = deadline {
+              if Instant::now() >= dl {
+                timed_out_ref.store(true, Ordering::Relaxed);
+                stop_ref.store(true, Ordering::Relaxed);
+                break;
+              }
+            }
+          }
+
+          let entry = &files_ref[file_idx];
+          let Some(buf) = &entry.content else {
+            continue;
+          };
+
+          if let Some(f) = &finder {
+            if f.find(buf).is_none() {
+              continue;
+            }
+            let bytes = buf.as_slice();
+            let mut line_num: u32 = 1;
+            let mut line_start: usize = 0;
+            let mut search_pos: usize = 0;
+
+            while let Some(rel_hit) = f.find(&bytes[search_pos..]) {
+              let abs_hit = search_pos + rel_hit;
+              let skipped = &bytes[line_start..abs_hit];
+              let newlines = memchr::memchr_iter(b'\n', skipped).count();
+              if newlines > 0 {
+                line_num = line_num.saturating_add(newlines as u32);
+                if let Some(last_nl) = memchr::memrchr(b'\n', skipped) {
+                  line_start += last_nl + 1;
+                }
+              }
+              let line_end = match memchr::memchr(b'\n', &bytes[abs_hit..]) {
+                Some(offset) => abs_hit + offset,
+                None => bytes.len(),
+              };
+              let mut slice = &bytes[line_start..line_end];
+              if slice.last() == Some(&b'\r') {
+                slice = &slice[..slice.len() - 1];
+              }
+              let text = String::from_utf8_lossy(slice).into_owned();
+
+              if !priority_lanes {
+                let prev = counter_ref.fetch_add(1, Ordering::Relaxed);
+                if prev >= max {
+                  truncated_ref.store(true, Ordering::Relaxed);
+                  stop_ref.store(true, Ordering::Relaxed);
+                  break;
+                }
+              }
+              out.push((
+                entry.lane,
+                ContentMatch {
+                  path: entry.rel_path.clone(),
+                  line: line_num,
+                  text,
+                },
+              ));
+
+              if line_end < bytes.len() {
+                line_start = line_end + 1;
+                line_num = line_num.saturating_add(1);
+                search_pos = line_start;
+              } else {
+                break;
+              }
+            }
+          } else if let Some(s) = &mut searcher {
+            let matcher = regex_ref.or(fallback_literal_matcher.as_ref());
+            if let Some(m) = matcher {
+              let _ = s.search_slice(
+                m,
+                buf.as_slice(),
+                UTF8(|line_num, line_text| {
+                  if !priority_lanes {
+                    let prev = counter_ref.fetch_add(1, Ordering::Relaxed);
+                    if prev >= max {
+                      truncated_ref.store(true, Ordering::Relaxed);
+                      stop_ref.store(true, Ordering::Relaxed);
+                      return Ok(false);
+                    }
+                  }
+                  let trimmed = line_text.trim_end_matches(['\r', '\n']).to_string();
+                  out.push((
+                    entry.lane,
+                    ContentMatch {
+                      path: entry.rel_path.clone(),
+                      line: line_num as u32,
+                      text: trimmed,
+                    },
+                  ));
+                  Ok(true)
+                }),
+              );
+            }
+          }
+        }
+        out
+      }));
+    }
+
+    handles
+      .into_iter()
+      .map(|h| h.join().unwrap_or_default())
+      .collect()
+  });
+
+  let timed_out = timed_out_flag.load(Ordering::Acquire);
+  let mut truncated = truncated_flag.load(Ordering::Acquire);
+
+  let matches = if priority_lanes {
+    let mut md = Vec::new();
+    let mut code = Vec::new();
+    let mut other = Vec::new();
+    for worker_vec in per_worker {
+      for (lane, m) in worker_vec {
+        match lane {
+          0 => md.push(m),
+          1 => code.push(m),
+          _ => other.push(m),
+        }
+      }
+    }
+    let total = md.len() + code.len() + other.len();
+    if total > max {
+      truncated = true;
+    }
+    let mut combined = Vec::with_capacity(total.min(max));
+    for m in md.into_iter().chain(code).chain(other) {
+      if combined.len() >= max {
+        truncated = true;
+        break;
+      }
+      combined.push(m);
+    }
+    combined
+  } else {
+    let mut combined = Vec::new();
+    for worker_vec in per_worker {
+      for (_, m) in worker_vec {
+        if combined.len() >= max {
+          truncated = true;
+          break;
+        }
+        combined.push(m);
+      }
+    }
+    combined
+  };
+
+  Ok(ContentSearchOutcome {
+    matches,
+    truncated,
+    timed_out,
+    metrics: if options.perf {
+      Some(SearchMetrics {
+        searches: 1,
+        child_run_ms: start.elapsed().as_secs_f64() * 1000.0,
+      })
+    } else {
+      None
+    },
+  })
+}
+
+fn mtime_nanos(meta: &fs::Metadata) -> u128 {
+  meta
+    .modified()
+    .ok()
+    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+    .map(|d| d.as_nanos())
+    .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use uuid::Uuid;
+
+  fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("atrium-search-cache-{name}-{}", Uuid::new_v4()));
+    fs::create_dir_all(&dir).expect("create dir");
+    dir
+  }
+
+  #[test]
+  fn cached_search_detects_edits_and_new_files_immediately() {
+    clear_session_search_cache();
+    let dir = temp_dir("fresh");
+    let f1 = dir.join("alpha.rs");
+    fs::write(&f1, "fn hello() {}\n").expect("write");
+
+    let req = ContentSearchOptions {
+      root: dir.clone(),
+      query: "NEEDLE_V2".to_string(),
+      regex: false,
+      all: true,
+      globs: None,
+      excludes: None,
+      type_defs: None,
+      type_select: None,
+      type_negate: None,
+      max: Some(50),
+      timeout_ms: Some(10_000),
+      perf: false,
+      root_is_file: false,
+      root_name: None,
+      priority_lanes: true,
+    };
+
+    let first = search_content_cached(&req, &[]).expect("first");
+    assert_eq!(first.matches.len(), 0);
+
+    fs::write(&f1, "fn hello() { /* NEEDLE_V2 */ }\n").expect("edit");
+    let second = search_content_cached(&req, &[]).expect("second");
+    assert_eq!(second.matches.len(), 1);
+    assert_eq!(second.matches[0].path, "alpha.rs");
+    assert_eq!(second.matches[0].line, 1);
+
+    let f2 = dir.join("beta.md");
+    fs::write(&f2, "# Docs\nNEEDLE_V2 here\n").expect("write f2");
+    let third = search_content_cached(&req, &[]).expect("third");
+    assert_eq!(third.matches.len(), 2);
+    assert_eq!(third.matches[0].path, "beta.md");
+    assert_eq!(third.matches[1].path, "alpha.rs");
+
+    let _ = fs::remove_dir_all(&dir);
+  }
+}
