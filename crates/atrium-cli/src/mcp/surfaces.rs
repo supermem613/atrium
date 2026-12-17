@@ -32,11 +32,9 @@ pub const SURFACE_ORDER: &[&str] = &["core", "read", "search"];
 pub const REQUIRED_SURFACES: &[&str] = &["core"];
 pub const DEFAULT_SEARCH_TIMEOUT_MS: u64 = 59_000;
 
-#[allow(dead_code)]
 pub const SURFACE_OPTION_DESCRIPTION: &str =
   "Comma-separated Atrium surfaces to enable (core is required). Repeatable. Defaults to all surfaces.";
 
-#[allow(dead_code)]
 pub const SEARCH_REPOSITORY_EXCLUDE_OPTION_DESCRIPTION: &str =
   "Replace the default repository metadata exclusions. Repeat the flag for multiple patterns.";
 
@@ -49,9 +47,7 @@ const CONTENT_MAX_OPTION_DESCRIPTION: &str =
 #[derive(Debug, Clone)]
 pub struct ResolvedSurfaceSelection {
   pub surfaces: Vec<&'static str>,
-  #[allow(dead_code)]
   pub tool_names: Vec<&'static str>,
-  #[allow(dead_code)]
   pub is_default: bool,
 }
 
