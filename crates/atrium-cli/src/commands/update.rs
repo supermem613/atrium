@@ -49,16 +49,85 @@ fn exec_checked(tool: &str, args: &[&str], cwd: &Path) -> Result<String, String>
   Ok(stdout)
 }
 
+fn is_atrium_checkout(dir: &Path) -> bool {
+  dir.join("Cargo.toml").is_file() && dir.join("crates").join("atrium-cli").is_dir()
+}
+
+fn compile_time_checkout_root() -> Option<PathBuf> {
+  Path::new(env!("CARGO_MANIFEST_DIR"))
+    .parent()
+    .and_then(|p| p.parent())
+    .map(Path::to_path_buf)
+}
+
 fn find_checkout_root() -> Result<PathBuf, String> {
   if let Ok(found) = detect_repo_root() {
-    return Ok(found);
+    if is_atrium_checkout(&found) {
+      return Ok(found);
+    }
   }
   if let Ok(cwd) = std::env::current_dir() {
-    if cwd.join("Cargo.toml").is_file() && cwd.join("crates").join("atrium-cli").is_dir() {
+    if is_atrium_checkout(&cwd) {
       return Ok(cwd);
     }
   }
-  Err("cannot locate Atrium Rust checkout from cwd or binary path".to_string())
+  if let Some(candidate) = compile_time_checkout_root() {
+    if is_atrium_checkout(&candidate) {
+      return Ok(candidate);
+    }
+  }
+  Err("cannot locate Atrium Rust checkout from cwd, binary path, or build root".to_string())
+}
+
+#[cfg(windows)]
+struct WindowsExeSlot {
+  current: PathBuf,
+  backup: PathBuf,
+}
+
+#[cfg(windows)]
+fn cleanup_stale_windows_backups(parent: &Path, file_name: &str) {
+  let prefix = format!("{file_name}.old");
+  if let Ok(entries) = fs::read_dir(parent) {
+    for entry in entries.flatten() {
+      if let Some(name) = entry.file_name().to_str() {
+        if name == prefix || name.starts_with(&format!("{prefix}.")) {
+          let _ = fs::remove_file(entry.path());
+        }
+      }
+    }
+  }
+}
+
+#[cfg(windows)]
+fn prepare_windows_exe_slot() -> Result<WindowsExeSlot, String> {
+  let current = std::env::current_exe()
+    .map_err(|e| format!("could not resolve current executable path: {e}"))?;
+  let file_name = current
+    .file_name()
+    .and_then(|n| n.to_str())
+    .ok_or_else(|| "current executable path has non-UTF-8 file name".to_string())?;
+  if let Some(parent) = current.parent() {
+    cleanup_stale_windows_backups(parent, file_name);
+  }
+  let backup = current.with_file_name(format!("{file_name}.old.{}", std::process::id()));
+  let _ = fs::remove_file(&backup);
+  // Windows locks a running executable against overwrite, but allows renaming it on
+  // the same volume so `cargo install` can write the fresh binary directly into place.
+  fs::rename(&current, &backup).map_err(|e| {
+    format!(
+      "could not move running executable {} aside before cargo install: {e}",
+      current.display()
+    )
+  })?;
+  Ok(WindowsExeSlot { current, backup })
+}
+
+#[cfg(windows)]
+fn restore_windows_exe_if_missing(slot: &WindowsExeSlot) {
+  if !slot.current.exists() && slot.backup.exists() {
+    let _ = fs::rename(&slot.backup, &slot.current);
+  }
 }
 
 pub fn run_update(args: &[String]) -> Result<i32, String> {
@@ -97,11 +166,23 @@ pub fn run_update(args: &[String]) -> Result<i32, String> {
       .map(|s| s.trim().to_string())
       .filter(|s| !s.is_empty());
 
-    let _ = exec_checked(
+    #[cfg(windows)]
+    let exe_slot = prepare_windows_exe_slot()?;
+
+    let install_res = exec_checked(
       "cargo",
-      &["install", "--path", "crates/atrium-cli", "--force"],
+      &["install", "--path", "crates/atrium-cli", "--locked", "--force"],
       &repo_root,
-    )?;
+    );
+
+    #[cfg(windows)]
+    if let Err(err) = install_res {
+      restore_windows_exe_if_missing(&exe_slot);
+      return Err(err);
+    }
+
+    #[cfg(not(windows))]
+    install_res?;
 
     let plugin_installed = install_and_verify_plugin(&repo_root).is_ok();
     let already_up_to_date = !pulled && before_rev == after_rev;
@@ -157,3 +238,44 @@ pub fn run_update(args: &[String]) -> Result<i32, String> {
     }
   }
 }
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn embedded_build_source_root_is_atrium_checkout() {
+    let root = compile_time_checkout_root().expect("compile-time checkout root");
+    assert!(
+      is_atrium_checkout(&root),
+      "expected embedded build source root to be an Atrium checkout: {}",
+      root.display()
+    );
+  }
+
+  #[cfg(windows)]
+  #[test]
+  fn restore_windows_exe_moves_backup_back_when_current_missing() {
+    let dir = std::env::temp_dir().join(format!(
+      "atrium-update-slot-test-{}",
+      std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let current = dir.join("atrium.exe");
+    let backup = dir.join("atrium.exe.old");
+    fs::write(&backup, b"old-binary").expect("write backup");
+    let slot = WindowsExeSlot {
+      current: current.clone(),
+      backup: backup.clone(),
+    };
+
+    restore_windows_exe_if_missing(&slot);
+
+    assert!(current.is_file());
+    assert!(!backup.exists());
+    assert_eq!(fs::read(&current).expect("read restored"), b"old-binary");
+    let _ = fs::remove_dir_all(&dir);
+  }
+}
+
