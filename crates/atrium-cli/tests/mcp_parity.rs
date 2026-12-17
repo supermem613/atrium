@@ -3,6 +3,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 struct McpClient {
@@ -117,6 +118,15 @@ impl Drop for McpClient {
   }
 }
 
+fn shared_client() -> &'static Mutex<(McpClient, Value)> {
+  static CLIENT: OnceLock<Mutex<(McpClient, Value)>> = OnceLock::new();
+  CLIENT.get_or_init(|| {
+    let mut client = McpClient::spawn(&[]);
+    let init_response = client.initialize();
+    Mutex::new((client, init_response))
+  })
+}
+
 fn make_temp_dir(label: &str) -> PathBuf {
   let nanos = std::time::SystemTime::now()
     .duration_since(std::time::UNIX_EPOCH)
@@ -129,8 +139,8 @@ fn make_temp_dir(label: &str) -> PathBuf {
 
 #[test]
 fn mcp_initialize_lists_all_eight_tools_and_version_3() {
-  let mut client = McpClient::spawn(&[]);
-  let init = client.initialize();
+  let mut guard = shared_client().lock().expect("shared MCP client");
+  let (client, init) = &mut *guard;
   assert_eq!(init["result"]["serverInfo"]["name"], "atrium");
   assert_eq!(init["result"]["serverInfo"]["version"], "3.0.0");
   let instructions = init["result"]["instructions"].as_str().unwrap_or("");
@@ -172,47 +182,54 @@ fn mcp_read_line_byte_continuation_and_stale_snapshot_rejection() {
   }
   fs::write(&file, &text).unwrap();
 
-  let mut client = McpClient::spawn(&[]);
-  client.initialize();
+  let next_read = {
+    let mut guard = shared_client().lock().expect("shared MCP client");
+    let (client, _) = &mut *guard;
 
-  // Line range array lenient codec
-  let (r1, err1) = client.call_tool(
-    "read",
-    json!({
-      "path": file.to_string_lossy(),
-      "startLine": [2, 4]
-    }),
-  );
-  assert!(!err1);
-  assert_eq!(r1["ok"], true);
-  assert_eq!(r1["range"], json!([2, 4]));
-  assert!(r1["content"].as_str().unwrap().contains("line-0002"));
+    // Line range array lenient codec
+    let (r1, err1) = client.call_tool(
+      "read",
+      json!({
+        "path": file.to_string_lossy(),
+        "startLine": [2, 4]
+      }),
+    );
+    assert!(!err1);
+    assert_eq!(r1["ok"], true);
+    assert_eq!(r1["range"], json!([2, 4]));
+    assert!(r1["content"].as_str().unwrap().contains("line-0002"));
 
-  // Oversized spill produces byte-mode nextRead
-  let (r2, err2) = client.call_tool(
-    "read",
-    json!({
-      "path": file.to_string_lossy(),
-      "startLine": 1,
-      "endLine": 400
-    }),
-  );
-  assert!(!err2);
-  assert!(r2["content"]["file"].is_string(), "expected spilled file artifact: {r2}");
-  let next_read = &r2["nextRead"];
-  assert!(next_read["snapshot"].is_string());
+    // Oversized spill produces byte-mode nextRead
+    let (r2, err2) = client.call_tool(
+      "read",
+      json!({
+        "path": file.to_string_lossy(),
+        "startLine": 1,
+        "endLine": 400
+      }),
+    );
+    assert!(!err2);
+    assert!(r2["content"]["file"].is_string(), "expected spilled file artifact: {r2}");
+    let next_read = r2["nextRead"].clone();
+    assert!(next_read["snapshot"].is_string());
 
-  // Follow byte-mode continuation
-  let (r3, err3) = client.call_tool("read", next_read.clone());
-  assert!(!err3);
-  assert_eq!(r3["ok"], true);
-  assert!(r3["content"].as_str().unwrap().contains("line-0001"));
+    // Follow byte-mode continuation
+    let (r3, err3) = client.call_tool("read", next_read.clone());
+    assert!(!err3);
+    assert_eq!(r3["ok"], true);
+    assert!(r3["content"].as_str().unwrap().contains("line-0001"));
+    next_read
+  };
 
   // Mutate underlying file and verify stale snapshot rejection
   let spill_path = next_read["path"].as_str().unwrap();
   fs::write(spill_path, "mutated-content").unwrap();
-  let (r4, err4) = client.call_tool("read", next_read.clone());
-  assert!(err4 || r4["ok"] == false, "expected stale snapshot error: {r4}");
+  {
+    let mut guard = shared_client().lock().expect("shared MCP client");
+    let (client, _) = &mut *guard;
+    let (r4, err4) = client.call_tool("read", next_read.clone());
+    assert!(err4 || r4["ok"] == false, "expected stale snapshot error: {r4}");
+  }
 
   let _ = fs::remove_dir_all(&dir);
 }
@@ -223,50 +240,52 @@ fn mcp_run_denies_shells_and_handles_file_args_and_background_handoff() {
   let arg_file = dir.join("arg.txt");
   fs::write(&arg_file, "--version").unwrap();
 
-  let mut client = McpClient::spawn(&[]);
-  client.initialize();
+  {
+    let mut guard = shared_client().lock().expect("shared MCP client");
+    let (client, _) = &mut *guard;
 
-  // Shell denial
-  for shell in ["cmd", "powershell", "pwsh", "bash", "sh"] {
+    // Shell denial
+    for shell in ["cmd", "powershell", "pwsh", "bash", "sh"] {
+      let (res, is_err) = client.call_tool(
+        "run",
+        json!({
+          "tool": shell,
+          "args": ["-c", "echo hi"]
+        }),
+      );
+      assert!(is_err || res["ok"] == false, "shell {shell} should be denied: {res}");
+    }
+
+    // Direct execution with {file} arg value
+    let atrium_bin = env!("CARGO_BIN_EXE_atrium");
     let (res, is_err) = client.call_tool(
       "run",
       json!({
-        "tool": shell,
-        "args": ["-c", "echo hi"]
+        "tool": atrium_bin,
+        "args": [{ "file": arg_file.to_string_lossy() }]
       }),
     );
-    assert!(is_err || res["ok"] == false, "shell {shell} should be denied: {res}");
+    assert!(!is_err, "unexpected error: {res}");
+    assert_eq!(res["ok"], true);
+    assert_eq!(res["stdout"].as_str().unwrap().trim(), "3.0.0");
+
+    // Cached schema introspection
+    let t0 = Instant::now();
+    let (s1, e1) = client.call_tool("schema", json!({ "tool": atrium_bin }));
+    assert!(!e1, "schema error: {s1}");
+    assert_eq!(s1["ok"], true);
+    let _first_ms = t0.elapsed();
+
+    let t1 = Instant::now();
+    let (s2, e2) = client.call_tool("schema", json!({ "tool": atrium_bin }));
+    assert!(!e2);
+    assert_eq!(s2["ok"], true);
+    assert!(
+      t1.elapsed() < Duration::from_millis(250),
+      "cached schema took too long: {:?}",
+      t1.elapsed()
+    );
   }
-
-  // Direct execution with {file} arg value
-  let atrium_bin = env!("CARGO_BIN_EXE_atrium");
-  let (res, is_err) = client.call_tool(
-    "run",
-    json!({
-      "tool": atrium_bin,
-      "args": [{ "file": arg_file.to_string_lossy() }]
-    }),
-  );
-  assert!(!is_err, "unexpected error: {res}");
-  assert_eq!(res["ok"], true);
-  assert_eq!(res["stdout"].as_str().unwrap().trim(), "3.0.0");
-
-  // Cached schema introspection
-  let t0 = Instant::now();
-  let (s1, e1) = client.call_tool("schema", json!({ "tool": atrium_bin }));
-  assert!(!e1, "schema error: {s1}");
-  assert_eq!(s1["ok"], true);
-  let _first_ms = t0.elapsed();
-
-  let t1 = Instant::now();
-  let (s2, e2) = client.call_tool("schema", json!({ "tool": atrium_bin }));
-  assert!(!e2);
-  assert_eq!(s2["ok"], true);
-  assert!(
-    t1.elapsed() < Duration::from_millis(250),
-    "cached schema took too long: {:?}",
-    t1.elapsed()
-  );
 
   let _ = fs::remove_dir_all(&dir);
 }
@@ -277,72 +296,81 @@ fn mcp_search_freshness_detects_create_edit_and_delete() {
   let f1 = dir.join("alpha.rs");
   fs::write(&f1, "fn needle_v1() {}\n").unwrap();
 
-  let mut client = McpClient::spawn(&[]);
-  client.initialize();
-
-  let (g1, e1) = client.call_tool(
-    "grep-code",
-    json!({
-      "root": dir.to_string_lossy(),
-      "query": "needle_v1"
-    }),
-  );
-  assert!(!e1);
-  assert_eq!(g1["matches"].as_array().unwrap().len(), 1);
+  {
+    let mut guard = shared_client().lock().expect("shared MCP client");
+    let (client, _) = &mut *guard;
+    let (g1, e1) = client.call_tool(
+      "grep-code",
+      json!({
+        "root": dir.to_string_lossy(),
+        "query": "needle_v1"
+      }),
+    );
+    assert!(!e1);
+    assert_eq!(g1["matches"].as_array().unwrap().len(), 1);
+  }
 
   // Create new file + mutate existing file
   let f2 = dir.join("beta.rs");
   fs::write(&f2, "fn needle_v2() {}\n").unwrap();
   fs::write(&f1, "fn needle_updated() {}\n").unwrap();
 
-  let (ff, e2) = client.call_tool(
-    "find-files",
-    json!({
-      "root": dir.to_string_lossy(),
-      "glob": "**/*.rs"
-    }),
-  );
-  assert!(!e2);
-  assert_eq!(ff["matches"].as_array().unwrap().len(), 2);
+  {
+    let mut guard = shared_client().lock().expect("shared MCP client");
+    let (client, _) = &mut *guard;
+    let (ff, e2) = client.call_tool(
+      "find-files",
+      json!({
+        "root": dir.to_string_lossy(),
+        "glob": "**/*.rs"
+      }),
+    );
+    assert!(!e2);
+    assert_eq!(ff["matches"].as_array().unwrap().len(), 2);
 
-  let (g2, e3) = client.call_tool(
-    "grep",
-    json!({
-      "root": dir.to_string_lossy(),
-      "query": "needle_v2"
-    }),
-  );
-  assert!(!e3);
-  assert_eq!(g2["matches"].as_array().unwrap().len(), 1);
+    let (g2, e3) = client.call_tool(
+      "grep",
+      json!({
+        "root": dir.to_string_lossy(),
+        "query": "needle_v2"
+      }),
+    );
+    assert!(!e3);
+    assert_eq!(g2["matches"].as_array().unwrap().len(), 1);
 
-  let (g3, e4) = client.call_tool(
-    "grep",
-    json!({
-      "root": dir.to_string_lossy(),
-      "query": "needle_v1"
-    }),
-  );
-  assert!(!e4);
-  assert_eq!(g3["matches"].as_array().unwrap().len(), 0);
+    let (g3, e4) = client.call_tool(
+      "grep",
+      json!({
+        "root": dir.to_string_lossy(),
+        "query": "needle_v1"
+      }),
+    );
+    assert!(!e4);
+    assert_eq!(g3["matches"].as_array().unwrap().len(), 0);
+  }
 
   // Delete beta.rs
   fs::remove_file(&f2).unwrap();
-  let (ff2, _) = client.call_tool(
-    "find-files",
-    json!({
-      "root": dir.to_string_lossy(),
-      "glob": "**/*.rs"
-    }),
-  );
-  assert_eq!(ff2["matches"].as_array().unwrap().len(), 1);
+  {
+    let mut guard = shared_client().lock().expect("shared MCP client");
+    let (client, _) = &mut *guard;
+    let (ff2, _) = client.call_tool(
+      "find-files",
+      json!({
+        "root": dir.to_string_lossy(),
+        "glob": "**/*.rs"
+      }),
+    );
+    assert_eq!(ff2["matches"].as_array().unwrap().len(), 1);
+  }
 
   let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn mcp_framing_recovers_after_malformed_json_line() {
-  let mut client = McpClient::spawn(&[]);
-  client.initialize();
+  let mut guard = shared_client().lock().expect("shared MCP client");
+  let (client, _) = &mut *guard;
 
   // Send malformed JSON line (server ignores malformed frame without wedging stdin)
   client.send_raw(b"{not-valid-json\n");
@@ -355,36 +383,60 @@ fn mcp_framing_recovers_after_malformed_json_line() {
 #[test]
 fn cli_subcommands_return_v3_contract() {
   let bin = env!("CARGO_BIN_EXE_atrium");
-  let ver = Command::new(bin).arg("--version").output().unwrap();
-  assert!(ver.status.success());
-  assert_eq!(String::from_utf8_lossy(&ver.stdout).trim(), "3.0.0");
-
-  let doc = Command::new(bin).args(["doctor", "--json"]).output().unwrap();
-  assert!(doc.status.success());
-  let doc_json: Value = serde_json::from_slice(&doc.stdout).unwrap();
-  assert_eq!(doc_json["ok"], true);
-
-  let schema = Command::new(bin)
-    .args(["schema", "--summary"])
-    .output()
-    .unwrap();
-  assert!(schema.status.success());
-  let s_json: Value = serde_json::from_slice(&schema.stdout).unwrap();
-  assert_eq!(s_json["cliVersion"], "3.0.0");
-  assert_eq!(s_json["commandCount"], 14);
-
-  let cfg = Command::new(bin).arg("mcp-config").output().unwrap();
-  assert!(cfg.status.success());
-  let c_json: Value = serde_json::from_slice(&cfg.stdout).unwrap();
-  assert_eq!(c_json["mcpServers"]["atrium"]["command"], "atrium");
-  assert_eq!(c_json["mcpServers"]["atrium"]["args"], json!(["mcp-server"]));
-
-  // Verify extension shim does not reference dist/
   let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
     .parent()
     .unwrap()
     .parent()
     .unwrap();
-  let ext_src = fs::read_to_string(repo_root.join("extension").join("atrium.mjs")).unwrap();
+  let ext_path = repo_root.join("extension").join("atrium.mjs");
+
+  let (ver, doc, schema, cfg, node_check) = std::thread::scope(|scope| {
+    let ver = scope.spawn(|| Command::new(bin).arg("--version").output().unwrap());
+    let doc = scope.spawn(|| Command::new(bin).args(["doctor", "--json"]).output().unwrap());
+    let schema = scope.spawn(|| {
+      Command::new(bin)
+        .args(["schema", "--summary"])
+        .output()
+        .unwrap()
+    });
+    let cfg = scope.spawn(|| Command::new(bin).arg("mcp-config").output().unwrap());
+    let node_check = scope.spawn(|| {
+      Command::new("node")
+        .arg("--check")
+        .arg(&ext_path)
+        .output()
+        .unwrap()
+    });
+
+    (
+      ver.join().unwrap(),
+      doc.join().unwrap(),
+      schema.join().unwrap(),
+      cfg.join().unwrap(),
+      node_check.join().unwrap(),
+    )
+  });
+
+  assert!(ver.status.success());
+  assert_eq!(String::from_utf8_lossy(&ver.stdout).trim(), "3.0.0");
+
+  assert!(doc.status.success());
+  let doc_json: Value = serde_json::from_slice(&doc.stdout).unwrap();
+  assert_eq!(doc_json["ok"], true);
+
+  assert!(schema.status.success());
+  let s_json: Value = serde_json::from_slice(&schema.stdout).unwrap();
+  assert_eq!(s_json["cliVersion"], "3.0.0");
+  assert_eq!(s_json["commandCount"], 14);
+
+  assert!(cfg.status.success());
+  let c_json: Value = serde_json::from_slice(&cfg.stdout).unwrap();
+  assert_eq!(c_json["mcpServers"]["atrium"]["command"], "atrium");
+  assert_eq!(c_json["mcpServers"]["atrium"]["args"], json!(["mcp-server"]));
+
+  assert!(node_check.status.success());
+
+  // Verify extension shim does not reference dist/
+  let ext_src = fs::read_to_string(&ext_path).unwrap();
   assert!(!ext_src.contains("../dist/"), "extension/atrium.mjs must not import ../dist/");
 }
