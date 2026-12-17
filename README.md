@@ -2,14 +2,14 @@
 
 > Copilot CLI extension that supersedes built-in tool primitives with faster, more powerful versions out of the box.
 
-Atrium is a Copilot CLI extension that supersedes the built-in tool primitives with faster, more powerful versions. Its MCP server exposes a small tool surface:
+Atrium v3.0.0 is a native Rust MCP server and CLI binary (`atrium`) with an in-process parallel search engine, SIMD file reader, cached schema introspector, and zero Node.js server dependency. Its MCP server exposes eight tools:
 
-- `atrium.schema` — discover a tool's invocation shape by asking the tool itself.
-- `atrium.run` — run a named CLI or executable with structured args and JSON results.
-- `atrium.operation-wait` — wait for a durable operation by id, handed off by any Atrium tool.
-- `atrium.operation-cancel` — cancel an Atrium-owned subprocess tree for a durable operation.
-- `atrium.read` — read a UTF-8 text file with deterministic line-range clamping.
-- `atrium.find-files`, `atrium.grep`, `atrium.grep-code` — search files through first-class MCP primitives.
+- `atrium.schema`: discover a tool's invocation shape by asking the tool itself.
+- `atrium.run`: run a named CLI or executable with structured args and JSON results.
+- `atrium.operation-wait`: wait for a durable operation by id, handed off by any Atrium tool.
+- `atrium.operation-cancel`: cancel an Atrium-owned subprocess tree for a durable operation.
+- `atrium.read`: read a UTF-8 text file with deterministic line-range clamping and byte paging.
+- `atrium.find-files`, `atrium.grep`, `atrium.grep-code`: search files through in-process parallel Rust primitives.
 
 Large stdout/stderr and read content are written to temp files and returned as paths, so agents do not dump large text into the conversation context.
 
@@ -43,47 +43,52 @@ Interpretation: persistent Atrium MCP calls are effectively direct-spawn speed a
 ## Quick start
 
 ```bash
-git clone https://github.com/<you>/atrium.git ~/repos/atrium
+git clone https://github.com/supermem613/atrium.git ~/repos/atrium
 cd ~/repos/atrium
-bun install
-bun run build
-bun link    # makes `atrium` available globally
+cargo install --path crates/atrium-cli --force
+atrium --version
+atrium doctor --json
 ```
 
-Requires Bun 1.3+ (package manager and script runner), Node.js 22+ for the published CLI runtime and node:test runner, and a Rust toolchain (`cargo`) to compile the native search addon. Atrium's search tools run in-process through a native search engine, a napi-rs addon embedding ripgrep's crates. The addon is the only search engine, so search fails hard when no prebuilt addon is available. `bun run build` compiles the addon automatically on the first build (when it is missing) and then runs `tsc`. Run `atrium doctor` to confirm the in-process addon is active; it fails when the addon is absent.
+Requires a Rust toolchain (`cargo`). All MCP server surfaces, search primitives, SIMD file reading, and CLI subcommands compile into one native `atrium` binary. Run `atrium doctor` to verify runtime health and temp-artifact write access.
 
 ## Commands
 
 ```bash
 atrium --help
+atrium --version
 atrium doctor          # health check (use --json for machine output)
 atrium schema          # machine-readable command catalog
 atrium schema --summary
 atrium mcp-config      # MCP config JSON for Copilot CLI
 atrium mcp-server      # stdio MCP server entrypoint
 atrium mcp-server --surface core,read # enable a subset of surfaces (core is required)
-atrium mcp-schema reflux # debug MCP schema through a local MCP client
+atrium mcp-schema reflux # debug MCP schema in-process
 atrium mcp-run node -- --version
-atrium mcp-run node -- -e "setTimeout(() => console.log('done'), 90000)"
 atrium mcp-operation-wait <operationId>
 atrium mcp-operation-cancel <operationId>
-atrium install-plugin   # install the Atrium agent, skill, MCP config, and extension assets
-atrium update          # pull with sd or git, install dependencies, and rebuild
+atrium install-plugin   # install the Atrium agent, skill, and native MCP config
+atrium update          # pull with sd or git and rebuild via cargo install
 ```
 
 ## Connect to Copilot CLI
 
-Build first:
+Install the native binary first:
 
 ```bash
-bun run build
+cargo install --path crates/atrium-cli --force
 ```
 
 Register globally:
 
 ```powershell
-bun link
 copilot mcp add atrium -- atrium mcp-server
+```
+
+Install the self-contained Copilot CLI extension shim:
+
+```powershell
+node scripts/install-extension-shim.mjs
 ```
 
 Or inspect the JSON config Atrium emits:
@@ -98,11 +103,7 @@ To install the Copilot plugin package once, build Atrium and run:
 atrium install-plugin
 ```
 
-The command invokes `copilot plugin install` for the local
-`.github/plugin` directory. It refreshes the cached plugin when it is
-available and keeps the MCP server pointed at this Atrium checkout. Run
-`atrium update` after pulling changes to rebuild Atrium and reinstall the
-plugin.
+The command invokes `copilot plugin install` for the local `.github/plugin` directory and writes a native `atrium mcp-server` configuration. Run `atrium update` after pulling changes to rebuild Atrium and reinstall the binary.
 
 ## Surfaces
 

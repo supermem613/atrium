@@ -3,7 +3,6 @@ resolver = "2"
 members = [
   "crates/atrium-core",
   "crates/atrium-cli",
-  "crates/atrium-search",
 ]
 
 [workspace.package]

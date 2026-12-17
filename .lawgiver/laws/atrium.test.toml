@@ -63,3 +63,21 @@ fn ok() -> &'static str {
     "cmd.exe"
 }
 '''
+
+[[case]]
+name = "typescript-source-file-fails"
+law = "atrium/no-typescript-sources"
+file = "src/legacy.ts"
+expect = "fail"
+code = '''
+export const x = 1;
+'''
+
+[[case]]
+name = "rust-source-file-passes"
+law = "atrium/no-typescript-sources"
+file = "crates/atrium-core/src/lib.rs"
+expect = "pass"
+code = '''
+pub fn ok() {}
+'''

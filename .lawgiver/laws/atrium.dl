@@ -36,3 +36,13 @@ violation(File, Line, Col, Val) :-
     !contains(File, "crates/atrium-cli/src/mcp/instructions.rs"),
     !contains(File, "tests/"),
     matches(Val, "^(cmd\\.exe|powershell\\.exe|pwsh\\.exe|/bin/sh|/bin/bash|/bin/zsh)$").
+
+@law atrium/no-typescript-sources
+@severity error
+@message "TypeScript source files are forbidden in the pure-Rust Atrium repository."
+@fix "Implement Atrium functionality in crates/atrium-core or crates/atrium-cli."
+@lang any
+
+violation(File, 1, 1, File) :-
+    file(File, _),
+    matches(File, "\\.tsx?$").

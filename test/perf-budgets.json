@@ -1,5 +1,0 @@
-{
-  "defaultTestMs": 20000,
-  "slowThresholdMs": 3000,
-  "tests": []
-}
