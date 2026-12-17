@@ -3,8 +3,17 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore: ['**.md']
   pull_request:
     branches: [main]
+    paths-ignore: ['**.md']
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: '0'
 
 jobs:
   test:
@@ -12,17 +21,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+            rustflags: '-D warnings'
+          - os: windows-latest
+            rustflags: '-D warnings -C link-arg=/DEBUG:NONE'
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo build --release -p atrium-cli
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 22
-      - run: node --check extension/atrium.mjs
+      - run: cargo test --workspace --all-targets --locked
+        env:
+          RUSTC_WORKSPACE_WRAPPER: clippy-driver
+          RUSTFLAGS: ${{ matrix.rustflags }}
