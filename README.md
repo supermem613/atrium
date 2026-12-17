@@ -50,6 +50,16 @@ atrium --version
 atrium doctor --json
 ```
 
+On Windows, from the repository root, use the following wrappers:
+
+```bat
+.\build-install.cmd
+.\install.cmd
+.\test.cmd
+```
+
+`.\build-install.cmd` builds and installs the native binary with Windows active-executable lock handling. `.\install.cmd` delegates to that build-and-install wrapper. `.\test.cmd` runs the workspace test suite.
+
 Requires a Rust toolchain (`cargo`). All MCP server surfaces, search primitives, SIMD file reading, and CLI subcommands compile into one native `atrium` binary. Run `atrium doctor` to verify runtime health and temp-artifact write access.
 
 ## Commands
