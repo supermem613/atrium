@@ -50,15 +50,16 @@ atrium --version
 atrium doctor --json
 ```
 
-On Windows, from the repository root, use the following wrappers:
+From the repository root, build, install, and test with Cargo:
 
-```bat
-.\build-install.cmd
-.\install.cmd
-.\test.cmd
+```bash
+cargo build --release --locked
+cargo install --path crates/atrium-cli --locked --bin atrium --force
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --all-targets --locked
 ```
 
-`.\build-install.cmd` builds and installs the native binary with Windows active-executable lock handling. `.\install.cmd` delegates to that build-and-install wrapper. `.\test.cmd` runs the workspace test suite.
+On Windows, stop active Atrium processes before reinstalling if they hold the installed executable open. The optional Linux check is `cargo check --workspace --all-targets --target x86_64-unknown-linux-gnu --locked`.
 
 Requires a Rust toolchain (`cargo`). All MCP server surfaces, search primitives, SIMD file reading, and CLI subcommands compile into one native `atrium` binary. Run `atrium doctor` to verify runtime health and temp-artifact write access.
 
