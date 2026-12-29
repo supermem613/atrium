@@ -310,7 +310,7 @@ The local `atrium mcp-run` debug command reissues `operation-wait` within the sa
 For performance checks:
 
 ```bash
-bun run benchmark -- --command node-version --iterations 15 --warmup 3
+cargo bench -p atrium-cli --bench verbs
 ```
 
 For the CLI-driven workflow for investigating a single MCP verb's performance, see [docs/perf.md](docs/perf.md).
@@ -357,7 +357,7 @@ bun run test:unit           # unit tests only
 bun run test:integration    # integration tests only
 # Filtered paths: bun run test -- "test/unit/foo.test.ts"
 # Do not pass suite paths to bare `bun test`; Bun treats them as its own filters.
-bun run benchmark           # compare direct, PowerShell-wrapped, and Atrium MCP calls
+cargo bench -p atrium-cli --bench verbs   # measure every MCP verb, see docs/perf.md
 bun run clean               # remove dist/
 ```
 

@@ -213,6 +213,7 @@ fn cases(fixture: &Fixture, smoke: bool) -> Vec<Case> {
   vec![
     warm("schema/atrium-verb", "schema", json!({ "tool": "atrium-grep" })),
     warm("schema/executable", "schema", json!({ "tool": env!("CARGO_BIN_EXE_atrium") })),
+    warm("schema/large", "schema", json!({ "tool": me })),
     warm("run/noop", "run", json!({ "tool": me, "args": ["--child-noop"] })),
     warm("read/slice", "read", slice.clone()),
     cold("read/slice-cold", "read", slice),
@@ -282,6 +283,13 @@ fn median(values: &[f64]) -> f64 {
 fn run_as_child(mode: &str) -> bool {
   match mode {
     "--child-noop" => true,
+    // The `schema` verb starts its target with this argument. The reply is about 150 KB, which is
+    // the size of the largest schema in daily use (`sd schema`, 160 KB).
+    "schema" => {
+      let command = json!({ "name": "command", "flags": ["-a", "-b"], "summary": "Do one thing." });
+      println!("{}", json!({ "commands": vec![command; 2_000] }));
+      true
+    }
     "--child-sleep" => {
       thread::sleep(Duration::from_secs(60));
       true

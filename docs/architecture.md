@@ -313,7 +313,7 @@ The execution queue adds no child-process work when fewer than 4 commands are ac
 Run the benchmark with:
 
 ```powershell
-bun run benchmark -- --command node-version --iterations 15 --warmup 3
+cargo bench -p atrium-cli --bench verbs
 ```
 
 ## Surface registry and advertised instructions
@@ -427,7 +427,7 @@ is removed.
 | `src\core\search\` | In-process search for `find-files`, `grep`, and `grep-code`: request normalization, the napi-rs addon loader, and the file and content search runners. |
 | `crates\atrium-search\` | Rust napi-rs addon embedding ripgrep's crates. It is the only search engine, so a missing prebuilt makes search fail hard. |
 | `src\commands\mcpDebug.ts` | Local debug CLI commands that call Atrium through an MCP client. |
-| `scripts\benchmark-atrium.mjs` | Performance harness comparing direct, PowerShell-wrapped, and Atrium MCP calls. |
+| `crates\atrium-cli\benches\verbs.rs` | Latency benchmark for every MCP verb, with an A/B mode. |
 
 ## Non-goals
 
