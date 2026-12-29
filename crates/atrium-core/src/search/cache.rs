@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::sinks::UTF8;
@@ -27,6 +27,10 @@ const MAX_CACHED_ROOTS: usize = 8;
 const MAX_CACHED_FILES_PER_ROOT: usize = 25_000;
 const MAX_CACHED_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_TOTAL_CACHE_BYTES: usize = 128 * 1024 * 1024;
+/// How long a root that cannot be cached goes straight to the uncached search. A failed build
+/// costs as much as a search (19 ms on a 150 MB root), so one retry in this interval is cheap, and
+/// a root that shrinks below the limits becomes cacheable again.
+const UNCACHEABLE_RETRY_AFTER: Duration = Duration::from_secs(300);
 
 #[derive(Clone)]
 struct CachedFileEntry {
@@ -61,6 +65,9 @@ struct SessionSearchCache {
   trees: HashMap<TreeCacheKey, Arc<CachedTree>>,
   order: VecDeque<TreeCacheKey>,
   total_bytes: usize,
+  /// Roots over the cache limits, keyed with whether the failed build loaded file contents.
+  /// A root can be too large to cache with contents and still be cacheable without them.
+  uncacheable: HashMap<(TreeCacheKey, bool), Instant>,
 }
 
 impl SessionSearchCache {
@@ -69,11 +76,26 @@ impl SessionSearchCache {
       trees: HashMap::with_capacity(MAX_CACHED_ROOTS),
       order: VecDeque::with_capacity(MAX_CACHED_ROOTS),
       total_bytes: 0,
+      uncacheable: HashMap::new(),
     }
   }
 
   fn get(&self, key: &TreeCacheKey) -> Option<Arc<CachedTree>> {
     self.trees.get(key).cloned()
+  }
+
+  fn is_uncacheable(&self, key: &TreeCacheKey, load_content: bool) -> bool {
+    self
+      .uncacheable
+      .get(&(key.clone(), load_content))
+      .is_some_and(|marked| marked.elapsed() < UNCACHEABLE_RETRY_AFTER)
+  }
+
+  fn mark_uncacheable(&mut self, key: TreeCacheKey, load_content: bool) {
+    self
+      .uncacheable
+      .retain(|_, marked| marked.elapsed() < UNCACHEABLE_RETRY_AFTER);
+    self.uncacheable.insert((key, load_content), Instant::now());
   }
 
   fn put(&mut self, key: TreeCacheKey, tree: Arc<CachedTree>) {
@@ -108,6 +130,7 @@ pub fn clear_session_search_cache() {
     cache.trees.clear();
     cache.order.clear();
     cache.total_bytes = 0;
+    cache.uncacheable.clear();
   }
 }
 
@@ -145,25 +168,13 @@ pub fn search_content_cached(
   }
 
   let key = TreeCacheKey {
-    root: canonical_root.clone(),
+    root: canonical_root,
     all: options.all,
     base_excludes: base_excludes.to_vec(),
   };
 
-  let existing = global_search_cache()
-    .lock()
-    .ok()
-    .and_then(|cache| cache.get(&key));
-
   let start = Instant::now();
-  let tree = match obtain_fresh_tree(
-    existing,
-    key,
-    &canonical_root,
-    options.all,
-    base_excludes,
-    true,
-  ) {
+  let tree = match obtain_fresh_tree(key, true) {
     Some(tree) => tree,
     None => return search_content(options),
   };
@@ -195,25 +206,13 @@ pub fn search_files_cached(
   }
 
   let key = TreeCacheKey {
-    root: canonical_root.clone(),
+    root: canonical_root,
     all: options.all,
     base_excludes: base_excludes.to_vec(),
   };
 
-  let existing = global_search_cache()
-    .lock()
-    .ok()
-    .and_then(|cache| cache.get(&key));
-
   let start = Instant::now();
-  let tree = match obtain_fresh_tree(
-    existing,
-    key,
-    &canonical_root,
-    options.all,
-    base_excludes,
-    false,
-  ) {
+  let tree = match obtain_fresh_tree(key, false) {
     Some(tree) => tree,
     None => return search_files(options),
   };
@@ -221,28 +220,40 @@ pub fn search_files_cached(
   scan_cached_tree_files(&tree, options, start)
 }
 
-fn obtain_fresh_tree(
+/// Returns `None` when the root cannot be cached and the caller must search it directly.
+fn obtain_fresh_tree(key: TreeCacheKey, load_content: bool) -> Option<Arc<CachedTree>> {
+  let existing = {
+    let cache = global_search_cache().lock().ok()?;
+    if cache.is_uncacheable(&key, load_content) {
+      return None;
+    }
+    cache.get(&key)
+  };
+  let tree = refresh_or_build_tree(existing, key.clone(), load_content);
+  if tree.is_none() {
+    if let Ok(mut cache) = global_search_cache().lock() {
+      cache.mark_uncacheable(key, load_content);
+    }
+  }
+  tree
+}
+
+fn refresh_or_build_tree(
   existing: Option<Arc<CachedTree>>,
   key: TreeCacheKey,
-  canonical_root: &Path,
-  all: bool,
-  base_excludes: &[String],
   load_content: bool,
 ) -> Option<Arc<CachedTree>> {
+  let build = || build_cached_tree_parallel(&key.root, key.all, &key.base_excludes, load_content);
   let (tree, should_store) = match existing {
     Some(cached) => match revalidate_cached_tree(&cached) {
       RevalidateOutcome::Fresh(same) => (same, false),
       RevalidateOutcome::Updated(updated) => (updated, true),
       RevalidateOutcome::NeedsRebuild => {
-        let rebuilt =
-          build_cached_tree_parallel(canonical_root, all, base_excludes, load_content)?;
-        (rebuilt, true)
+        (build()?, true)
       }
     },
     None => {
-      let built =
-        build_cached_tree_parallel(canonical_root, all, base_excludes, load_content)?;
-      (built, true)
+      (build()?, true)
     }
   };
 
@@ -1042,6 +1053,14 @@ mod tests {
   use super::*;
   use uuid::Uuid;
 
+  /// The cache is global to the process, and tests clear it, so cache tests run one at a time.
+  fn exclusive_cache() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_session_search_cache();
+    guard
+  }
+
   fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("atrium-search-cache-{name}-{}", Uuid::new_v4()));
     fs::create_dir_all(&dir).expect("create dir");
@@ -1050,7 +1069,7 @@ mod tests {
 
   #[test]
   fn cached_search_detects_edits_and_new_files_immediately() {
-    clear_session_search_cache();
+    let _cache = exclusive_cache();
     let dir = temp_dir("fresh");
     let f1 = dir.join("alpha.rs");
     fs::write(&f1, "fn hello() {}\n").expect("write");
@@ -1093,8 +1112,56 @@ mod tests {
   }
 
   #[test]
+  fn root_over_the_byte_limit_is_marked_once_and_edits_stay_visible() {
+    let _cache = exclusive_cache();
+    let dir = temp_dir("oversize");
+    let body = "x".repeat(MAX_CACHED_FILE_BYTES as usize);
+    for i in 0..=(MAX_TOTAL_CACHE_BYTES / body.len()) {
+      fs::write(dir.join(format!("part{i}.txt")), &body).expect("write part");
+    }
+    let key = TreeCacheKey {
+      root: fs::canonicalize(&dir).expect("canonical root"),
+      all: true,
+      base_excludes: Vec::new(),
+    };
+    assert!(obtain_fresh_tree(key.clone(), true).is_none());
+    let marked = |load_content| {
+      global_search_cache()
+        .lock()
+        .expect("cache")
+        .is_uncacheable(&key, load_content)
+    };
+    assert!(marked(true));
+    assert!(!marked(false), "a metadata-only tree must stay cacheable");
+    assert!(obtain_fresh_tree(key.clone(), false).is_some());
+
+    let request = ContentSearchOptions {
+      root: dir.clone(),
+      query: "NEW_NEEDLE".to_string(),
+      regex: false,
+      all: true,
+      globs: None,
+      excludes: None,
+      type_defs: None,
+      type_select: None,
+      type_negate: None,
+      max: Some(5),
+      timeout_ms: Some(10_000),
+      perf: false,
+      root_is_file: false,
+      root_name: None,
+      priority_lanes: true,
+    };
+    assert!(search_content_cached(&request, &[]).expect("search").matches.is_empty());
+    fs::write(dir.join("added.txt"), "NEW_NEEDLE\n").expect("write");
+    let found = search_content_cached(&request, &[]).expect("search").matches;
+    assert_eq!(found.len(), 1);
+    let _ = fs::remove_dir_all(&dir);
+  }
+
+  #[test]
   fn find_files_populates_metadata_without_loading_contents_and_grep_hydrates_lazily() {
-    clear_session_search_cache();
+    let _cache = exclusive_cache();
     let dir = temp_dir("lazy");
     let file = dir.join("alpha.rs");
     fs::write(&file, "before\n").expect("write");
