@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -28,6 +29,8 @@ const MAX_CACHED_ROOTS: usize = 8;
 const MAX_CACHED_FILES_PER_ROOT: usize = 25_000;
 const MAX_CACHED_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_TOTAL_CACHE_BYTES: usize = 128 * 1024 * 1024;
+/// Files up to this size, which includes most source files, are still read in one call.
+const BINARY_PROBE_BYTES: u64 = 64 * 1024;
 /// How long a root that cannot be cached goes straight to the uncached search. A failed build
 /// costs as much as a search (19 ms on a 150 MB root), so one retry in this interval is cheap, and
 /// a root that shrinks below the limits becomes cacheable again.
@@ -445,8 +448,8 @@ fn build_cached_tree_parallel(
       let lane = classify_lane(&path);
 
       let content = if load_content && size <= MAX_CACHED_FILE_BYTES {
-        match fs::read(&path) {
-          Ok(raw) if memchr::memchr(0, &raw).is_none() => {
+        match read_text(&path, size) {
+          Ok(Some(raw)) => {
             let new_total = shared_bytes.fetch_add(raw.len(), Ordering::Relaxed) + raw.len();
             if new_total > MAX_TOTAL_CACHE_BYTES {
               overflowed.store(true, Ordering::Relaxed);
@@ -519,8 +522,8 @@ fn hydrate_tree_contents(tree: &CachedTree) -> Option<Arc<CachedTree>> {
           let mut local_total = 0usize;
           for (local_idx, file) in chunk.iter().enumerate() {
             let content = if file.size <= MAX_CACHED_FILE_BYTES {
-              match fs::read(&file.abs_path) {
-                Ok(raw) if memchr::memchr(0, &raw).is_none() => {
+              match read_text(&file.abs_path, file.size) {
+                Ok(Some(raw)) => {
                   match local_total.checked_add(raw.len()) {
                     Some(updated) if updated <= MAX_TOTAL_CACHE_BYTES => {
                       local_total = updated;
@@ -712,8 +715,8 @@ fn revalidate_cached_tree(tree: &Arc<CachedTree>) -> RevalidateOutcome {
         total_bytes = total_bytes.saturating_sub(old.len());
       }
       entry.content = if sz <= MAX_CACHED_FILE_BYTES {
-        match fs::read(&entry.abs_path) {
-          Ok(raw) if memchr::memchr(0, &raw).is_none() => {
+        match read_text(&entry.abs_path, sz) {
+          Ok(Some(raw)) => {
             total_bytes += raw.len();
             Some(Arc::new(raw))
           }
@@ -1075,6 +1078,22 @@ fn scan_cached_tree_content(
   })
 }
 
+/// Reads a file for the content cache. Returns `None` for a binary file, which is one that has a
+/// NUL byte anywhere. Most binary files have one in the first block, so the rest is not read.
+fn read_text(path: &Path, size: u64) -> io::Result<Option<Vec<u8>>> {
+  let mut file = fs::File::open(path)?;
+  let mut raw = Vec::with_capacity(size as usize + 1);
+  if size > BINARY_PROBE_BYTES {
+    file.by_ref().take(BINARY_PROBE_BYTES).read_to_end(&mut raw)?;
+    if memchr::memchr(0, &raw).is_some() {
+      return Ok(None);
+    }
+  }
+  let probed = raw.len();
+  file.read_to_end(&mut raw)?;
+  Ok(memchr::memchr(0, &raw[probed..]).is_none().then_some(raw))
+}
+
 fn mtime_nanos(meta: &fs::Metadata) -> u128 {
   meta
     .modified()
@@ -1192,6 +1211,29 @@ mod tests {
     fs::write(dir.join("added.txt"), "NEW_NEEDLE\n").expect("write");
     let found = search_content_cached(&request, &[]).expect("search").matches;
     assert_eq!(found.len(), 1);
+    let _ = fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn read_text_keeps_whole_text_and_rejects_a_nul_at_any_position() {
+    let dir = temp_dir("read-text");
+    let path = dir.join("sample");
+    let probe = BINARY_PROBE_BYTES as usize;
+    for len in [0, 1, probe, probe + 1, 3 * probe] {
+      let text = vec![b'a'; len];
+      fs::write(&path, &text).expect("write text");
+      let read = read_text(&path, len as u64).expect("read text");
+      assert_eq!(read.as_deref(), Some(text.as_slice()), "length {len}");
+      for nul_at in [0, probe - 1, probe, len.saturating_sub(1)] {
+        if nul_at < len {
+          let mut binary = text.clone();
+          binary[nul_at] = 0;
+          fs::write(&path, &binary).expect("write binary");
+          let read = read_text(&path, len as u64).expect("read binary");
+          assert_eq!(read, None, "length {len}, NUL at {nul_at}");
+        }
+      }
+    }
     let _ = fs::remove_dir_all(&dir);
   }
 
