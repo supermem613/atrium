@@ -18,6 +18,7 @@ pub const DEFAULT_GENERATED_SEARCH_EXCLUDES: &[&str] = &[
   "!**/.copilot/**",
   "!**/dist/**",
   "!**/build/**",
+  "!**/target/**",
   "!**/.next/**",
   "!**/coverage/**",
   "!**/.cache/**",

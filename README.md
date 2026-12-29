@@ -141,6 +141,9 @@ repository metadata exclusions with repeated
 `--search-repository-exclude <pattern>`
 arguments on `atrium mcp-server`, `atrium-mcp`, or `atrium mcp-config`.
 Call-specific `exclude` patterns extend the configured defaults.
+`grep-code` also always skips `node_modules`, `dist`, `build`, `target`, `.next`,
+`coverage`, `.cache`, and `.copilot` directories. `grep` and `find-files` still
+search them.
 
 ```bash
 atrium mcp-config --surface core,read

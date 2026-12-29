@@ -368,6 +368,34 @@ fn mcp_search_freshness_detects_create_edit_and_delete() {
 }
 
 #[test]
+fn grep_code_skips_build_and_vendor_dirs_that_grep_still_searches() {
+  let dir = make_temp_dir("generated-dirs");
+  for name in ["src", "node_modules", "dist", "target"] {
+    fs::create_dir_all(dir.join(name)).unwrap();
+    fs::write(dir.join(name).join("a.rs"), "generated_dir_needle\n").unwrap();
+  }
+  let mut client = shared_client().lock().unwrap_or_else(|e| e.into_inner());
+  let mut paths = |verb: &str| {
+    let args = json!({ "root": dir, "query": "generated_dir_needle" });
+    let (result, _) = client.0.call_tool(verb, args);
+    let matches = result["matches"].as_array().expect("matches");
+    let mut found: Vec<String> = matches
+      .iter()
+      .map(|m| m["path"].as_str().expect("path").to_string())
+      .collect();
+    found.sort();
+    found
+  };
+  // There is no .gitignore here, so only the default excludes can hide a directory.
+  assert_eq!(paths("grep-code"), ["src/a.rs"]);
+  assert_eq!(
+    paths("grep"),
+    ["dist/a.rs", "node_modules/a.rs", "src/a.rs", "target/a.rs"]
+  );
+  let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn mcp_framing_recovers_after_malformed_json_line() {
   let mut guard = shared_client().lock().expect("shared MCP client");
   let (client, _) = &mut *guard;
