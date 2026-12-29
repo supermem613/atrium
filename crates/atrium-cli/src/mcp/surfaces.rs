@@ -15,8 +15,8 @@ use atrium_core::read::{
 };
 use atrium_core::runner::{ExecutionQueueOption, RunExecutableInput, StartExecutableRunOptions};
 use atrium_core::search::{
-  configure_content_search_excludes, search_content_cached, search_files_cached,
-  ContentSearchOptions, FilesSearchOptions,
+  configure_content_search_excludes, glob_is_code_only, search_content_cached, search_files_cached,
+  ContentSearchOptions, FilesSearchOptions, Narrower,
 };
 use serde_json::{json, Value};
 
@@ -37,6 +37,9 @@ pub const SURFACE_OPTION_DESCRIPTION: &str =
 
 pub const SEARCH_REPOSITORY_EXCLUDE_OPTION_DESCRIPTION: &str =
   "Replace the default repository metadata exclusions. Repeat the flag for multiple patterns.";
+
+const ALL_OPTION_DESCRIPTION: &str =
+  "Search every folder, including generated ones such as node_modules and gitignored build output. Accepts a boolean or the strings \"true\"/\"false\". Defaults to false.";
 
 const FILE_MAX_OPTION_DESCRIPTION: &str =
   "Native produced-result cap: maximum number of file paths to return. Truncation is reported.";
@@ -368,7 +371,7 @@ pub fn tool_definition(name: &str) -> Option<Value> {
     "grep" => content_search_tool_definition(
       "grep",
       "Grep files",
-      "Unrestricted content search across the filesystem, including hidden, gitignored, and vendor files. Pass query as one pattern string or an array of patterns to match any of. Set regex true to treat patterns as regular expressions. For ignore-aware code search prefer grep-code.",
+      "Content search across the filesystem, including hidden and gitignored files. When glob matches only code extensions, such as **/*.rs, it skips generated folders and says so in warnings; set all true to include them. Without such a glob it searches everything. Pass query as one pattern string or an array of patterns to match any of. Set regex true to treat patterns as regular expressions. For ignore-aware code search prefer grep-code.",
     ),
     "grep-code" => content_search_tool_definition(
       "grep-code",
@@ -378,7 +381,7 @@ pub fn tool_definition(name: &str) -> Option<Value> {
     "find-files" => json!({
       "name": "find-files",
       "title": "Find files",
-      "description": "List file paths under a root, filtered by glob and exclude. Path discovery only; it never reads file contents. Includes hidden, gitignored, and vendor files. The tool exposes glob but not a type option.",
+      "description": "List file paths under a root, filtered by glob and exclude. Path discovery only; it never reads file contents. Includes hidden and gitignored files, but skips generated folders: node_modules, repository metadata, and build output that Git ignores. Warnings name skipped folders. It searches them when the root or glob names one, when nothing else matches, or when all is true. The tool exposes glob but not a type option.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -391,6 +394,10 @@ pub fn tool_definition(name: &str) -> Option<Value> {
             "type": "string",
             "minLength": 1,
             "description": "Optional glob to constrain the listing by path or name."
+          },
+          "all": {
+            "type": "boolean",
+            "description": ALL_OPTION_DESCRIPTION
           },
           "exclude": {
             "description": "Optional exclude pattern or patterns applied as negated globs.",
@@ -414,7 +421,7 @@ pub fn tool_definition(name: &str) -> Option<Value> {
 }
 
 fn content_search_tool_definition(name: &str, title: &str, description: &str) -> Value {
-  json!({
+  let mut definition = json!({
     "name": name,
     "title": title,
     "description": description,
@@ -462,7 +469,13 @@ fn content_search_tool_definition(name: &str, title: &str, description: &str) ->
       },
       "required": ["query"]
     }
-  })
+  });
+  // `grep-code` always applies the ignore rules, so it does not take this option.
+  if name == "grep" {
+    definition["inputSchema"]["properties"]["all"] =
+      json!({ "type": "boolean", "description": ALL_OPTION_DESCRIPTION });
+  }
+  definition
 }
 
 fn atrium_verb_description(name: &str) -> Option<Value> {
@@ -755,6 +768,52 @@ fn format_search_error(message: &str, timing_ms: u64, root: Option<&str>) -> Val
   }
 }
 
+/// How many skipped folders a warning names. The count covers the rest.
+const MAX_NAMED_SKIPPED_FOLDERS: usize = 5;
+
+fn name_folders(folders: &[String]) -> String {
+  let mut names = folders[..folders.len().min(MAX_NAMED_SKIPPED_FOLDERS)].join(", ");
+  if folders.len() > MAX_NAMED_SKIPPED_FOLDERS {
+    names.push_str(&format!(" and {} more", folders.len() - MAX_NAMED_SKIPPED_FOLDERS));
+  }
+  names
+}
+
+/// Runs a search that can skip generated folders and returns a warning about what it skipped. If
+/// nothing matches, it searches everything, so that an empty result is true for the whole root.
+fn search_narrowed<T>(
+  narrow: Option<Arc<Narrower>>,
+  excludes: &[String],
+  start: Instant,
+  search: impl Fn(Option<Arc<Narrower>>, u64) -> Result<T, String>,
+  can_retry: impl Fn(&T) -> bool,
+  is_empty: impl Fn(&T) -> bool,
+) -> Result<(T, Option<String>), String> {
+  let outcome = search(narrow.clone(), DEFAULT_SEARCH_TIMEOUT_MS)?;
+  let skipped = narrow.map(|n| n.skipped(excludes)).unwrap_or_default();
+  if skipped.is_empty() {
+    return Ok((outcome, None));
+  }
+  // Almost every root has repository metadata. A notice on each call would hide the useful ones.
+  let is_metadata = |dir: &str| matches!(dir.rsplit('/').next(), Some(".git" | ".sd"));
+  let notable: Vec<String> = skipped.iter().filter(|dir| !is_metadata(dir)).cloned().collect();
+  if is_empty(&outcome) && can_retry(&outcome) {
+    let elapsed = start.elapsed().as_millis() as u64;
+    // A timeout of 0 means "stop at once", so keep at least 1 ms.
+    let remaining = DEFAULT_SEARCH_TIMEOUT_MS.saturating_sub(elapsed).max(1);
+    let full = search(None, remaining)?;
+    let warning = (!is_empty(&full)).then(|| {
+      let names = name_folders(if notable.is_empty() { &skipped } else { &notable });
+      format!("nothing matched outside generated folders ({names}), so Atrium searched them too")
+    });
+    return Ok((full, warning));
+  }
+  let notice = (!notable.is_empty()).then(|| {
+    format!("skipped generated folders: {}. Set all true to include them.", name_folders(&notable))
+  });
+  Ok((outcome, notice))
+}
+
 fn handle_content_search(
   runtime: &SurfaceRuntime,
   args: &Value,
@@ -767,6 +826,10 @@ fn handle_content_search(
   let glob = parse_optional_nonempty_string(args, "glob")?;
   let exclude = parse_scalar_or_array_nonempty_strings(args, "exclude", false)?;
   let max = parse_optional_positive_usize(args, "max")?;
+  // `grep-code` has its own scope. A plain `grep` is narrowed only when the glob asks for code.
+  let can_narrow = all
+    && !parse_optional_lenient_bool(args, "all")?.unwrap_or(false)
+    && glob.as_deref().is_some_and(glob_is_code_only);
 
   if regex {
     if let Some(defect) = find_pattern_defect(&patterns) {
@@ -855,6 +918,9 @@ fn handle_content_search(
       }
     }
 
+    let narrow = (can_narrow && !root_is_file)
+      .then(|| Narrower::for_search(&effective_root, glob.as_deref()))
+      .flatten();
     let options = ContentSearchOptions {
       root: effective_root,
       query: resolved_query,
@@ -875,11 +941,27 @@ fn handle_content_search(
       root_is_file,
       root_name,
       priority_lanes: !resolved_regex,
+      narrow: None,
     };
 
-    match search_content_cached(&options, &base_excludes) {
-      Ok(outcome) => {
-        let mut warnings = Vec::new();
+    let searched = search_narrowed(
+      narrow,
+      exclude.as_deref().unwrap_or_default(),
+      start,
+      |narrow, timeout_ms| {
+        let options = ContentSearchOptions {
+          narrow,
+          timeout_ms: Some(timeout_ms),
+          ..options.clone()
+        };
+        search_content_cached(&options, &base_excludes)
+      },
+      |outcome| !outcome.timed_out,
+      |outcome| outcome.matches.is_empty(),
+    );
+    match searched {
+      Ok((outcome, skip_warning)) => {
+        let mut warnings = Vec::from_iter(skip_warning);
         if outcome.timed_out {
           warnings.push(format!("search stopped after {DEFAULT_SEARCH_TIMEOUT_MS} ms"));
         }
@@ -909,6 +991,7 @@ fn handle_find_files(runtime: &SurfaceRuntime, args: &Value) -> Result<ToolCallO
   let glob = parse_optional_nonempty_string(args, "glob")?;
   let exclude = parse_scalar_or_array_nonempty_strings(args, "exclude", false)?;
   let max = parse_optional_positive_usize(args, "max")?;
+  let all = parse_optional_lenient_bool(args, "all")?.unwrap_or(false);
   let handoff_ms = runtime.background_handoff_after_ms;
 
   let result = run_search_with_handoff(handoff_ms, move || {
@@ -937,7 +1020,10 @@ fn handle_find_files(runtime: &SurfaceRuntime, args: &Value) -> Result<ToolCallO
       (root_path, false, None)
     };
 
-    let norm_excludes = exclude.map(|list| {
+    let narrow = (!all && !root_is_file)
+      .then(|| Narrower::for_search(&effective_root, glob.as_deref()))
+      .flatten();
+    let norm_excludes = exclude.clone().map(|list| {
       list
         .into_iter()
         .map(|ex| if ex.starts_with('!') { ex } else { format!("!{ex}") })
@@ -954,11 +1040,27 @@ fn handle_find_files(runtime: &SurfaceRuntime, args: &Value) -> Result<ToolCallO
       perf: false,
       root_is_file,
       root_name,
+      narrow: None,
     };
 
-    match search_files_cached(&options, &[]) {
-      Ok(outcome) => {
-        let mut warnings = Vec::new();
+    let searched = search_narrowed(
+      narrow,
+      exclude.as_deref().unwrap_or_default(),
+      start,
+      |narrow, timeout_ms| {
+        let options = FilesSearchOptions {
+          narrow,
+          timeout_ms: Some(timeout_ms),
+          ..options.clone()
+        };
+        search_files_cached(&options, &[])
+      },
+      |outcome| !outcome.timed_out,
+      |outcome| outcome.paths.is_empty(),
+    );
+    match searched {
+      Ok((outcome, skip_warning)) => {
+        let mut warnings = Vec::from_iter(skip_warning);
         if outcome.timed_out {
           warnings.push(format!("search stopped after {DEFAULT_SEARCH_TIMEOUT_MS} ms"));
         }

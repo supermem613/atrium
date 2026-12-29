@@ -13,8 +13,13 @@ Native `find-files` derives the shared complete literal directory prefix from
 positive globs and starts traversal there when the prefix is safe beneath the
 requested root. Basename-only, absolute, parent-traversal, unsafe, and
 non-common patterns fall back to the requested root. Overrides remain relative
-to that original root, results remain root-relative, and all-mode searches still
-include hidden, ignored, and vendor files.
+to that original root, and results remain root-relative.
+
+`find-files`, and `grep` with a code-only glob, skip generated folders.
+`crates/atrium-core/src/search/narrow.rs` owns that decision for the direct and the
+cached search. It records each rule file it reads, so that a cached tree is rebuilt
+when a rule changes. The MCP layer adds the warnings and searches everything when
+nothing matched. See [Generated folders](search-primitives.md#generated-folders).
 
 PowerShell remains the right tool for ad-hoc scripting, variables, loops, pipelines, and interactive commands. Long-running single executable calls hand off a durable operation handle that the caller waits on with `operation-wait`.
 

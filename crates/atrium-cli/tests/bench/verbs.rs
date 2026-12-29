@@ -245,6 +245,7 @@ fn cases(fixture: &Fixture, smoke: bool) -> Vec<Case> {
     found(packages * dirs, cold("find-files/tree-cold", "find-files", find)),
     found(packages, warm("grep/tree", "grep", rare.clone())),
     found(packages, cold("grep/tree-cold", "grep", rare.clone())),
+    found(packages, warm("grep/tree-code-glob", "grep", json!({ "root": tree, "query": "RARE_NEEDLE", "glob": "**/*.rs" }))),
     found(0, warm("grep/oversize", "grep", json!({ "root": fixture.oversize, "query": "RARE_NEEDLE" }))),
     found(packages, warm("grep-code/tree", "grep-code", rare.clone())),
     found(packages, warm("grep-code/regex", "grep-code", json!({ "root": tree, "query": "RARE_\\w+", "regex": true }))),
@@ -255,7 +256,8 @@ fn cases(fixture: &Fixture, smoke: bool) -> Vec<Case> {
 /// Search cases for a real directory. Fixtures cannot reproduce the size and shape of every repo.
 fn root_cases(root: &str, query: &str) -> Vec<Case> {
   let content = json!({ "root": root, "query": query });
-  let find = json!({ "root": root, "glob": "**/package.json" });
+  // `all` keeps the scope equal to builds that did not skip generated folders.
+  let find = json!({ "root": root, "glob": "**/package.json", "all": true });
   let mut cases = Vec::new();
   for (cold, names) in [
     (true, ["find-files/root-cold", "grep/root-cold", "grep-code/root-cold"]),
