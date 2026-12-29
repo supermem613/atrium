@@ -16,7 +16,9 @@ use crate::runner::{
 };
 use crate::temp_paths::atrium_temp_dir;
 
-pub const DEFAULT_LONG_RUNNING_TIMEOUT_MS: u64 = 14_400_000;
+/// Last-resort stop for a hung program, which otherwise keeps its execution queue slot.
+/// Marcus Markiewicz chose 24 hours so that jobs longer than the earlier 4 hours can finish.
+pub const DEFAULT_LONG_RUNNING_TIMEOUT_MS: u64 = 86_400_000;
 pub const DEFAULT_REQUEST_SAFE_RESPONSE_BUDGET_MS: u64 = 10_000;
 pub const DEFAULT_WAIT_TIMEOUT_MS: u64 = DEFAULT_REQUEST_SAFE_RESPONSE_BUDGET_MS;
 

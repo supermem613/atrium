@@ -220,7 +220,7 @@ with `status:
 the `result` or `error`.
 It recovers from the persisted snapshot at `resultPath` when the handle is no
 longer in server memory. The request-safe response budget does not change the
-underlying operation lifetime: executable runs retain their fixed four-hour
+underlying operation lifetime: executable runs retain their fixed 24-hour
 timeout, while native searches retain their fixed 59-second timeout.
 
 `operation-cancel` is strictly scoped to Atrium-owned process trees. It uses
