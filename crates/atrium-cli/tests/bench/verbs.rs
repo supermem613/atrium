@@ -164,6 +164,8 @@ struct Case {
   args: Value,
   /// Cold cases start a new server for each sample, so no in-process cache helps.
   cold: bool,
+  /// The exact match count for a fixture search, so that an empty result cannot pass.
+  matches: Option<usize>,
 }
 
 struct Fixture {
@@ -225,8 +227,10 @@ fn cases(fixture: &Fixture, smoke: bool) -> Vec<Case> {
   let me = std::env::current_exe().expect("current exe");
   let tree = &fixture.tree;
   let line = if smoke { 100 } else { 40_000 };
-  let warm = |name, verb, args| Case { name, verb, args, cold: false };
-  let cold = |name, verb, args| Case { name, verb, args, cold: true };
+  let warm = |name, verb, args| Case { name, verb, args, cold: false, matches: None };
+  let cold = |name, verb, args| Case { name, verb, args, cold: true, matches: None };
+  let found = |count, case: Case| Case { matches: Some(count), ..case };
+  let (packages, dirs) = if smoke { (2, 2) } else { (20, 25) };
   let rare = json!({ "root": tree, "query": "RARE_NEEDLE" });
   let find = json!({ "root": tree, "glob": "**/file0.rs" });
   let slice = json!({ "path": fixture.big_file, "startLine": line, "count": 50 });
@@ -237,14 +241,14 @@ fn cases(fixture: &Fixture, smoke: bool) -> Vec<Case> {
     warm("run/noop", "run", json!({ "tool": me, "args": ["--child-noop"] })),
     warm("read/slice", "read", slice.clone()),
     cold("read/slice-cold", "read", slice),
-    warm("find-files/tree", "find-files", find.clone()),
-    cold("find-files/tree-cold", "find-files", find),
-    warm("grep/tree", "grep", rare.clone()),
-    cold("grep/tree-cold", "grep", rare.clone()),
-    warm("grep/oversize", "grep", json!({ "root": fixture.oversize, "query": "RARE_NEEDLE" })),
-    warm("grep-code/tree", "grep-code", rare.clone()),
-    warm("grep-code/regex", "grep-code", json!({ "root": tree, "query": "RARE_\\w+", "regex": true })),
-    cold("grep-code/tree-cold", "grep-code", rare),
+    found(packages * dirs, warm("find-files/tree", "find-files", find.clone())),
+    found(packages * dirs, cold("find-files/tree-cold", "find-files", find)),
+    found(packages, warm("grep/tree", "grep", rare.clone())),
+    found(packages, cold("grep/tree-cold", "grep", rare.clone())),
+    found(0, warm("grep/oversize", "grep", json!({ "root": fixture.oversize, "query": "RARE_NEEDLE" }))),
+    found(packages, warm("grep-code/tree", "grep-code", rare.clone())),
+    found(packages, warm("grep-code/regex", "grep-code", json!({ "root": tree, "query": "RARE_\\w+", "regex": true }))),
+    found(packages, cold("grep-code/tree-cold", "grep-code", rare)),
   ]
 }
 
@@ -259,7 +263,7 @@ fn root_cases(root: &str, query: &str) -> Vec<Case> {
   ] {
     let calls = [("find-files", &find), ("grep", &content), ("grep-code", &content)];
     for (name, (verb, args)) in names.into_iter().zip(calls) {
-      cases.push(Case { name, verb, args: args.clone(), cold });
+      cases.push(Case { name, verb, args: args.clone(), cold, matches: None });
     }
   }
   cases
@@ -351,6 +355,14 @@ fn main() -> ExitCode {
     Some(args.get(at + 1).unwrap_or_else(|| panic!("{name} needs a value")).clone())
   };
   let smoke = !args.iter().any(|a| a == "--bench");
+  if smoke {
+    // The smoke run takes less than 1 s. A server that never answers must not block CI.
+    thread::spawn(|| {
+      thread::sleep(Duration::from_secs(120));
+      eprintln!("The smoke run did not end within 120 s.");
+      std::process::exit(1);
+    });
+  }
   let only = option("--only");
   let selected = |name: &str| only.as_deref().is_none_or(|o| o.split(',').any(|part| name.contains(part)));
   let number = |name: &str, default: usize| {
@@ -398,6 +410,10 @@ fn main() -> ExitCode {
             shared.call_to_end(case.verb, &case.args)
           };
           assert!(succeeded(&result), "{} failed: {}", case.name, result["error"]);
+          if let Some(count) = case.matches {
+            let actual = result["matches"].as_array().map(Vec::len);
+            assert_eq!(actual, Some(count), "{} match count", case.name);
+          }
           record(&mut samples, case.name, build.label, ms);
           strip_volatile(&mut result);
           if expected.entry(case.name).or_insert_with(|| result.clone()) != &result

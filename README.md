@@ -419,7 +419,6 @@ docs/
   read-primitive.md # MCP read contract and range behavior
   search-primitives.md # MCP search contract and result shapes
 scripts/
-  benchmark-atrium.mjs # Performance harness for direct vs PowerShell vs Atrium
 test/
   run.mjs             # Cross-platform parallel test runner (HOME-sandboxed)
   perf-budgets.json   # Per-test time budgets enforced by the runner
