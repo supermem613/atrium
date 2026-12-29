@@ -105,6 +105,22 @@ impl Client {
     let elapsed = start.elapsed().as_secs_f64() * 1000.0;
     (elapsed, payload(&serde_json::from_str(&line).expect("JSON frame")))
   }
+
+  /// Like `call`, but follows a handoff until the operation ends. Without this, a search that takes
+  /// more than 10 s would count as 10 s and keep running under the next sample.
+  fn call_to_end(&mut self, verb: &str, args: &Value) -> (f64, Value) {
+    let (mut total, mut result) = self.call(verb, args);
+    while result["status"] == json!("running") || result["status"] == json!("continue") {
+      let wait = json!({ "operationId": result["operationId"] });
+      let (ms, next) = self.call("operation-wait", &wait);
+      total += ms;
+      result = next;
+    }
+    if result["operationId"].is_string() && result["result"].is_object() {
+      result = result["result"].take();
+    }
+    (total, result)
+  }
 }
 
 impl Drop for Client {
@@ -133,7 +149,11 @@ fn strip_volatile(value: &mut Value) {
       map.retain(|key, _| !VOLATILE_KEYS.contains(&key.as_str()));
       map.values_mut().for_each(strip_volatile);
     }
-    Value::Array(items) => items.iter_mut().for_each(strip_volatile),
+    Value::Array(items) => {
+      items.iter_mut().for_each(strip_volatile);
+      // Uncached searches run in parallel and return matches in no fixed order.
+      items.sort_by_cached_key(Value::to_string);
+    }
     _ => {}
   }
 }
@@ -226,6 +246,23 @@ fn cases(fixture: &Fixture, smoke: bool) -> Vec<Case> {
     warm("grep-code/regex", "grep-code", json!({ "root": tree, "query": "RARE_\\w+", "regex": true })),
     cold("grep-code/tree-cold", "grep-code", rare),
   ]
+}
+
+/// Search cases for a real directory. Fixtures cannot reproduce the size and shape of every repo.
+fn root_cases(root: &str, query: &str) -> Vec<Case> {
+  let content = json!({ "root": root, "query": query });
+  let find = json!({ "root": root, "glob": "**/package.json" });
+  let mut cases = Vec::new();
+  for (cold, names) in [
+    (true, ["find-files/root-cold", "grep/root-cold", "grep-code/root-cold"]),
+    (false, ["find-files/root", "grep/root", "grep-code/root"]),
+  ] {
+    let calls = [("find-files", &find), ("grep", &content), ("grep-code", &content)];
+    for (name, (verb, args)) in names.into_iter().zip(calls) {
+      cases.push(Case { name, verb, args: args.clone(), cold });
+    }
+  }
+  cases
 }
 
 struct Build {
@@ -330,7 +367,13 @@ fn main() -> ExitCode {
 
   let corpus = if smoke { "verbs-smoke" } else { "verbs-full" };
   let fixture = prepare_fixture(&Path::new(env!("CARGO_TARGET_TMPDIR")).join(corpus), smoke);
-  let cases: Vec<Case> = cases(&fixture, smoke).into_iter().filter(|c| selected(c.name)).collect();
+  let root = option("--root");
+  let query = option("--query").unwrap_or_else(|| "zz_no_such_needle".to_string());
+  let all_cases = match &root {
+    Some(root) => root_cases(root, &query),
+    None => cases(&fixture, smoke),
+  };
+  let cases: Vec<Case> = all_cases.into_iter().filter(|c| selected(c.name)).collect();
   let started = Instant::now();
   let mut samples = Samples::new();
   let mut expected: BTreeMap<&str, Value> = BTreeMap::new();
@@ -346,13 +389,13 @@ fn main() -> ExitCode {
       let mut shared = Client::start(&build.exe);
       for case in &cases {
         if !case.cold {
-          shared.call(case.verb, &case.args);
+          shared.call_to_end(case.verb, &case.args);
         }
         for _ in 0..if case.cold { 1 } else { iterations } {
           let (ms, mut result) = if case.cold {
-            Client::start(&build.exe).call(case.verb, &case.args)
+            Client::start(&build.exe).call_to_end(case.verb, &case.args)
           } else {
-            shared.call(case.verb, &case.args)
+            shared.call_to_end(case.verb, &case.args)
           };
           assert!(succeeded(&result), "{} failed: {}", case.name, result["error"]);
           record(&mut samples, case.name, build.label, ms);
@@ -366,7 +409,7 @@ fn main() -> ExitCode {
       }
     }
   }
-  if !smoke && selected("operation-cancel/running") {
+  if !smoke && root.is_none() && selected("operation-cancel/running") {
     measure_operations(&builds, &mut samples);
   }
 

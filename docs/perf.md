@@ -31,7 +31,7 @@ Treat this output as the detailed investigation report for one CLI rerun. It is 
 
 ## Benchmark usage
 
-`crates/atrium-cli/benches/verbs.rs` measures the MCP round trip of all eight verbs. It starts `atrium mcp-server`, sends JSON-RPC over stdio, and prints the median for each case.
+`crates/atrium-cli/tests/bench/verbs.rs` measures the MCP round trip of all eight verbs. It starts `atrium mcp-server`, sends JSON-RPC over stdio, and prints the median for each case.
 
 ```bash
 cargo bench -p atrium-cli --bench verbs
@@ -55,6 +55,8 @@ The benchmark alternates the two builds in each round, so a change in machine lo
 | `--only <text,text>` | Run only the cases whose name contains one of the texts. |
 | `--rounds <n>` | Server restarts for each build. Default 6. Cold cases take one sample in each round. |
 | `--iterations <n>` | Samples for each warm case in each round. Default 10. |
+| `--root <dir>` | Measure only the search verbs, on this directory. Use it to test a large repository. |
+| `--query <text>` | The literal text to search for with `--root`. The default has no match, so every file is scanned. |
 | `--json <path>` | Write the medians to a file. |
 
 ### Read the numbers

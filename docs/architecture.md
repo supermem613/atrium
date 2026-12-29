@@ -427,7 +427,7 @@ is removed.
 | `src\core\search\` | In-process search for `find-files`, `grep`, and `grep-code`: request normalization, the napi-rs addon loader, and the file and content search runners. |
 | `crates\atrium-search\` | Rust napi-rs addon embedding ripgrep's crates. It is the only search engine, so a missing prebuilt makes search fail hard. |
 | `src\commands\mcpDebug.ts` | Local debug CLI commands that call Atrium through an MCP client. |
-| `crates\atrium-cli\benches\verbs.rs` | Latency benchmark for every MCP verb, with an A/B mode. |
+| `crates\atrium-cli\tests\bench\verbs.rs` | Latency benchmark for every MCP verb, with an A/B mode. |
 
 ## Non-goals
 
