@@ -512,9 +512,16 @@ pub fn describe_tool_or_atrium_verb(tool: &str, queue: Option<Arc<ExecutionQueue
     },
     ..Default::default()
   };
-  let introspected = introspect_tool(tool, None, exec_opts);
+  let mut introspected = introspect_tool(tool, None, exec_opts);
   if introspected.ok {
-    return serde_json::to_value(introspected).unwrap_or_else(|_| json!({ "ok": false }));
+    // The schema is already a JSON value and can exceed 100 KB. Move it into the result, because
+    // `to_value` would rebuild every node.
+    let data = introspected.data.take();
+    let mut value = serde_json::to_value(introspected).unwrap_or_else(|_| json!({ "ok": false }));
+    if let (Some(object), Some(data)) = (value.as_object_mut(), data) {
+      object.insert("data".to_string(), data);
+    }
+    return value;
   }
 
   if let Some(desc) = atrium_verb_description(tool) {
