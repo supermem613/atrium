@@ -381,7 +381,7 @@ pub fn tool_definition(name: &str) -> Option<Value> {
     "find-files" => json!({
       "name": "find-files",
       "title": "Find files",
-      "description": "List file paths under a root, filtered by glob and exclude. Path discovery only; it never reads file contents. Includes hidden and gitignored files, but skips generated folders: node_modules, repository metadata, and build output that Git ignores. Warnings name skipped folders. It searches them when the root or glob names one, when nothing else matches, or when all is true. The tool exposes glob but not a type option.",
+      "description": "List file paths under a root, filtered by glob and exclude. Path discovery only; it never reads file contents. Includes hidden and gitignored files, but skips generated folders: node_modules, repository metadata (.git, and .sd next to it), and build output that Git ignores. Warnings name the skipped build and vendor folders. It searches them when the root or glob names one, when nothing else matches, or when all is true. The tool exposes glob but not a type option.",
       "inputSchema": {
         "type": "object",
         "properties": {

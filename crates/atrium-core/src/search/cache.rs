@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::sinks::UTF8;
 use grep_searcher::SearcherBuilder;
+use ignore::gitignore::gitconfig_excludes_path;
 use ignore::overrides::OverrideBuilder;
 use memchr::memmem;
 
@@ -86,6 +87,8 @@ struct CachedTree {
   /// skipped folders.
   ignored: Vec<IgnoredEntry>,
   rule_entries: Vec<PathBuf>,
+  /// The global excludes file that the Git config selected when the tree was built.
+  global_excludes: Option<PathBuf>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -403,6 +406,8 @@ fn confirm_ignored(tree: &CachedTree, candidates: Vec<IgnoredEntry>) -> Vec<Igno
 fn build_cached_tree_parallel(key: &TreeCacheKey, load_content: bool) -> Option<Arc<CachedTree>> {
   let TreeCacheKey { root, all, narrow, base_excludes } = key;
   let (canonical_root, all) = (root.as_path(), *all);
+  // Read before the walk, so that a later change counts as a change.
+  let global_excludes = gitconfig_excludes_path();
   let narrower = narrow.then(|| Arc::new(Narrower::default()));
   let mut overrides = OverrideBuilder::new(canonical_root);
   for exclude in base_excludes {
@@ -597,6 +602,7 @@ fn build_cached_tree_parallel(key: &TreeCacheKey, load_content: bool) -> Option<
     children: Arc::new(OnceLock::new()),
     ignored,
     rule_entries,
+    global_excludes,
   }))
 }
 
@@ -606,7 +612,7 @@ fn outer_ignore_files(root: &Path) -> Vec<(PathBuf, u64, u128)> {
   let parents = root.ancestors().skip(1);
   parents
     .flat_map(|dir| [dir.join(".gitignore"), dir.join(".ignore"), git_exclude_file(dir)])
-    .chain(ignore::gitignore::gitconfig_excludes_path())
+    .chain(gitconfig_excludes_path())
     .map(ignore_file_state)
     .collect()
 }
@@ -690,6 +696,7 @@ fn hydrate_tree_contents(tree: &CachedTree) -> Option<Arc<CachedTree>> {
     children: Arc::clone(&tree.children),
     ignored: tree.ignored.clone(),
     rule_entries: tree.rule_entries.clone(),
+    global_excludes: tree.global_excludes.clone(),
   }))
 }
 
@@ -705,7 +712,9 @@ type DirRevalidateChunk = Result<DirChanges, ()>;
 
 fn revalidate_cached_tree(tree: &Arc<CachedTree>) -> RevalidateOutcome {
   // If the rules changed, nothing that is known about ignored entries still holds.
-  if tree.ignore_files.iter().any(|known| ignore_file_state(known.0.clone()) != *known) {
+  let rules_changed = tree.ignore_files.iter().any(|known| ignore_file_state(known.0.clone()) != *known)
+    || (!tree.ignore_files.is_empty() && gitconfig_excludes_path() != tree.global_excludes);
+  if rules_changed {
     return RevalidateOutcome::NeedsRebuild {
       maybe_ignored: Vec::new(),
     };
@@ -889,6 +898,7 @@ fn revalidate_cached_tree(tree: &Arc<CachedTree>) -> RevalidateOutcome {
     children: Arc::clone(&tree.children),
     ignored: tree.ignored.clone(),
     rule_entries: tree.rule_entries.clone(),
+    global_excludes: tree.global_excludes.clone(),
   }))
 }
 

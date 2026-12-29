@@ -109,10 +109,10 @@ Atrium searches these folders anyway when:
 
 The result says what happened in `warnings`:
 
-- `skipped generated folders: node_modules, target. Set all true to include them.` The matches are not complete for those folders. Repository metadata is not named, because almost every root has it. A folder that `exclude` removes at every depth, such as `**/target/**`, is not named either.
+- `skipped generated folders: target, node_modules. Set all true to include them.` The matches are not complete for those folders. Repository metadata is not named, because almost every root has it. A folder that `exclude` removes at every depth, such as `**/target/**`, is not named either.
 - `nothing matched outside generated folders (target), so Atrium searched them too` The matches come from those folders.
 
-Atrium reads the ignore rules, not the Git index. A file that is committed inside an ignored build folder is also skipped.
+Atrium reads the ignore rules, not the Git index. A file that is committed inside an ignored build folder is also skipped. Atrium reads the global `core.excludesFile` setting, but not one that is set in the `.git/config` of a single repo.
 
 `grep-code` does not use these rules. It applies all ignore rules and a fixed list of folder names, and has no `all` option.
 

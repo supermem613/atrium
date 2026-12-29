@@ -15,6 +15,11 @@ struct McpClient {
 
 impl McpClient {
   fn spawn(extra_args: &[&str]) -> Self {
+    Self::spawn_with_home(extra_args, None)
+  }
+
+  /// `home` replaces the user's home folder, so that a test can own the global Git config.
+  fn spawn_with_home(extra_args: &[&str], home: Option<&Path>) -> Self {
     let bin = env!("CARGO_BIN_EXE_atrium");
     let mut cmd = Command::new(bin);
     cmd
@@ -23,6 +28,10 @@ impl McpClient {
       .stdin(Stdio::piped())
       .stdout(Stdio::piped())
       .stderr(Stdio::piped());
+    if let Some(home) = home {
+      cmd.env("HOME", home).env("USERPROFILE", home);
+      cmd.env_remove("XDG_CONFIG_HOME").env_remove("GIT_CONFIG_GLOBAL");
+    }
     let mut child = cmd.spawn().expect("spawn atrium mcp-server");
     let stdin = child.stdin.take().expect("stdin");
     let stdout = BufReader::new(child.stdout.take().expect("stdout"));
@@ -441,7 +450,7 @@ fn broad_searches_skip_only_proven_generated_dirs_and_say_so() {
   for _ in 0..2 {
     for (paths, warnings) in [find(json!({ "glob": "**/{a,local}.rs" })), grep(json!({ "glob": "**/*.rs" }))] {
       assert_eq!(paths, kept);
-      assert!(warnings.contains("node_modules, target"), "{warnings}");
+      assert!(warnings.contains("target, node_modules"), "{warnings}");
       assert!(warnings.contains("all true"), "{warnings}");
     }
   }
@@ -475,6 +484,47 @@ fn broad_searches_skip_only_proven_generated_dirs_and_say_so() {
   assert!(!find(json!({})).0.contains(&"target/a.rs".to_string()));
   fs::remove_dir_all(dir.join("target")).unwrap();
   assert!(!find(json!({})).1.contains("target"));
+  let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_change_of_the_global_excludes_file_takes_effect_at_once() {
+  let dir = make_temp_dir("global-excludes");
+  let (home, repo) = (dir.join("home"), dir.join("repo"));
+  fs::create_dir_all(repo.join(".git")).unwrap();
+  fs::create_dir_all(&home).unwrap();
+  write_needle(repo.join("src/a.rs"));
+  write_needle(repo.join("build/a.rs"));
+  let rules = home.join("rules");
+  fs::write(&rules, "build/\n").unwrap();
+  let config = format!("[core]\nexcludesFile = {}\n", rules.display()).replace('\\', "/");
+  let mut client = McpClient::spawn_with_home(&[], Some(&home));
+  client.initialize();
+  let mut count = |verb: &str| {
+    let args = json!({ "root": repo, "query": "narrow_needle", "glob": "**/a.rs" });
+    client.call_tool(verb, args).0["matches"].as_array().expect("matches").len()
+  };
+  for (text, find_files) in [("", 2), (config.as_str(), 1), ("", 2)] {
+    fs::write(home.join(".gitconfig"), text).unwrap();
+    assert_eq!(count("find-files"), find_files, "find-files with config {text:?}");
+  }
+  let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_notice_names_build_folders_before_vendor_folders() {
+  let dir = make_temp_dir("notice-order");
+  fs::create_dir_all(dir.join(".git")).unwrap();
+  fs::write(dir.join(".gitignore"), "build\n").unwrap();
+  for package in ["a", "b", "c", "d", "e"] {
+    write_needle(dir.join(package).join("node_modules/x.rs"));
+  }
+  write_needle(dir.join("src/build/x.rs"));
+  write_needle(dir.join("src/x.rs"));
+  let (paths, warnings) = search_paths("find-files", json!({ "root": dir, "glob": "**/x.rs" }));
+  assert_eq!(paths, ["src/x.rs"]);
+  assert!(warnings.contains("folders: src/build, a/node_modules"), "{warnings}");
+  assert!(warnings.contains("and 1 more"), "{warnings}");
   let _ = fs::remove_dir_all(&dir);
 }
 

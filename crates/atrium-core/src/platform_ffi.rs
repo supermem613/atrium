@@ -188,6 +188,10 @@ pub fn terminate_windows_process_tree(root_pid: u32) {
       let mut entry: ProcessEntry32W = std::mem::zeroed();
       entry.size = std::mem::size_of::<ProcessEntry32W>() as u32;
       let mut more = Process32FirstW(snapshot.as_raw_handle(), &mut entry);
+      if more == 0 {
+        let err = std::io::Error::last_os_error();
+        eprintln!("atrium: cannot read the process list, so child processes may still run: {err}");
+      }
       while more != 0 {
         out.push((entry.process_id, entry.parent_process_id));
         more = Process32NextW(snapshot.as_raw_handle(), &mut entry);
