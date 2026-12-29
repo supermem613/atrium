@@ -68,12 +68,13 @@ pub fn search_instruction_fragment() -> String {
   format!(
     "Search primitives:\n\
 - Content search verbs grep and grep-code use Atrium's in-process native search engine. find-files lists paths with Atrium's native file engine and never reads contents.\n\
-- grep and grep-code take query as one pattern or an array of patterns to match any of. Set regex true to treat patterns as regular expressions. grep and find-files are unrestricted and include hidden, gitignored, and vendor files. grep-code is ignore-aware and skips hidden, gitignored, and vendor files.\n\
+- grep and grep-code take query as one pattern or an array of patterns to match any of. Set regex true to treat patterns as regular expressions. grep and find-files include hidden and gitignored files. grep-code is ignore-aware and skips hidden, gitignored, and vendor files.\n\
+- find-files, and grep with a glob that matches only code extensions, skip generated folders: node_modules, repository metadata, and build output that Git ignores (dist, build, target, coverage, .next, .cache). Warnings name the skipped build and vendor folders, so do not treat such a result as complete for them. Atrium searches them when root or glob names one, or when nothing else matches. Set all true to always include them.\n\
 - Patterns match literally by default. Narrow with glob and exclude, and cap results with max. max is the native produced-result cap: the native search stops after producing max matches or paths, truncation is surfaced in warnings, and max does not bound files visited or work for sparse or zero-match searches. Results are structured JSON: file matches carry matches[].path, and content matches also carry matches[].line and matches[].text. Surface any normalization warnings.\n\
 - When the search surface is enabled and callable, prefer Atrium search primitives for repository path and content discovery. If one is deferred, use the host tool-search mechanism to surface the exact primitive before choosing a host search tool.\n\
 - These are first-class Atrium MCP tools. Use them for search instead of shelling out.\n\n\
 Search safety:\n\
-- Always pass a root. Use find-files for path or name discovery, grep-code for git-aware code content search, and grep for unrestricted content search.\n\
+- Always pass a root. Use find-files for path or name discovery, grep-code for git-aware code content search, and grep for content outside code, such as docs, config, hidden files, and ignored files.\n\
 - Do not fall back to a separate shell search or a separate glob tool for discovery. These primitives replace shelling out to rg, grep, find, findstr, or Select-String.\n\
 - On a timeout, retry narrower: a tighter glob, a more specific query, or a lower max. Lower max is only useful when enough results are already being produced to reach the cap; otherwise narrow the query, glob, or path instead. Never fall back to a raw shell search.\n\n\
 {SEARCH_POLICY_CONTEXT}"

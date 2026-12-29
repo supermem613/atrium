@@ -13,8 +13,13 @@ Native `find-files` derives the shared complete literal directory prefix from
 positive globs and starts traversal there when the prefix is safe beneath the
 requested root. Basename-only, absolute, parent-traversal, unsafe, and
 non-common patterns fall back to the requested root. Overrides remain relative
-to that original root, results remain root-relative, and all-mode searches still
-include hidden, ignored, and vendor files.
+to that original root, and results remain root-relative.
+
+`find-files`, and `grep` with a code-only glob, skip generated folders.
+`crates/atrium-core/src/search/narrow.rs` owns that decision for the direct and the
+cached search. It records each rule file it reads, so that a cached tree is rebuilt
+when a rule changes. The MCP layer adds the warnings and searches everything when
+nothing matched. See [Generated folders](search-primitives.md#generated-folders).
 
 PowerShell remains the right tool for ad-hoc scripting, variables, loops, pipelines, and interactive commands. Long-running single executable calls hand off a durable operation handle that the caller waits on with `operation-wait`.
 
@@ -313,7 +318,7 @@ The execution queue adds no child-process work when fewer than 4 commands are ac
 Run the benchmark with:
 
 ```powershell
-bun run benchmark -- --command node-version --iterations 15 --warmup 3
+cargo bench -p atrium-cli --bench verbs
 ```
 
 ## Surface registry and advertised instructions
@@ -427,7 +432,7 @@ is removed.
 | `src\core\search\` | In-process search for `find-files`, `grep`, and `grep-code`: request normalization, the napi-rs addon loader, and the file and content search runners. |
 | `crates\atrium-search\` | Rust napi-rs addon embedding ripgrep's crates. It is the only search engine, so a missing prebuilt makes search fail hard. |
 | `src\commands\mcpDebug.ts` | Local debug CLI commands that call Atrium through an MCP client. |
-| `scripts\benchmark-atrium.mjs` | Performance harness comparing direct, PowerShell-wrapped, and Atrium MCP calls. |
+| `crates\atrium-cli\tests\bench\verbs.rs` | Latency benchmark for every MCP verb, with an A/B mode. |
 
 ## Non-goals
 

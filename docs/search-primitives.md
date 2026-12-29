@@ -75,6 +75,7 @@ Optional:
 - `root` for `grep` and `grep-code` when the search is a directory walk or a relative `path`.
 - `glob`: constrain searched paths.
 - `exclude`: skip matching paths, applied as a negated glob.
+- `all`: for `find-files` and `grep` only. Search [generated folders](#generated-folders) too. Defaults to `false`. Accepts a boolean or the strings `"true"`/`"false"`.
 - Literal content searches with a positive `glob` use one native walk. Positive globs override native file-type filters, so separate type lanes would repeat the same search. Searches with only negated globs keep their existing type lanes.
 - `max`: native produced-result cap. The native search stops after producing `max` matches or paths, and truncation is surfaced in warnings. It does not bound files visited or work for sparse or zero-match searches. Lower `max` is only useful when enough results are already being produced to reach the cap; otherwise narrow the query, glob, or path. Accepts an integer or a numeric string such as `"20"`.
 
@@ -82,11 +83,38 @@ Optional:
 
 | Goal | Preferred tool | Scope |
 | --- | --- | --- |
-| Find paths and file names | `find-files` | unrestricted |
-| Broad content search across the filesystem | `grep` | unrestricted |
+| Find paths and file names | `find-files` | all files except [generated folders](#generated-folders) |
+| Broad content search across the filesystem | `grep` | all files. A code-only `glob` skips [generated folders](#generated-folders) |
 | Code-oriented implementation investigation | `grep-code` | ignore-aware content search across nonignored files |
 
-`grep` and `find-files` are **unrestricted**: they include hidden, gitignored, and vendor files such as `node_modules`. `grep-code` is **ignore-aware** and skips hidden, gitignored, and vendor files. Prefer `grep-code` for symbols, APIs, tests, command handlers, error strings, and docs related to code. Use `grep` for broad filesystem content or generated and dependency artifacts. There is no `find-code` tool; use `find-files` for path discovery.
+`grep` and `find-files` include hidden and gitignored files. `grep-code` is **ignore-aware** and skips hidden, gitignored, and vendor files. Prefer `grep-code` for symbols, APIs, tests, command handlers, error strings, and docs related to code. Use `grep` for broad filesystem content or generated and dependency artifacts. There is no `find-code` tool; use `find-files` for path discovery.
+
+## Generated folders
+
+`grep` and `find-files` include hidden and gitignored files. To keep generated files out of the results, two broad searches skip generated folders: every `find-files` call, and a `grep` call whose `glob` matches only code extensions, such as `**/*.rs` or `*.{ts,tsx}`.
+
+A folder is skipped only with proof that it holds no source:
+
+| Folder | Skipped when |
+| --- | --- |
+| `node_modules`, `.git` | always |
+| `.sd` | it is next to a `.git` entry. Another `.sd` folder can hold worktrees |
+| `dist`, `build`, `target`, `coverage`, `.next`, `.cache` | Git ignores it, or ignores a folder above it. `src/build/` stays visible when it is not ignored |
+
+Atrium searches these folders anyway when:
+
+- `all` is `true`.
+- `root` is inside one of them, `path` names a file, or `glob` names one, such as `target/**` or `**/{dist,lib}/**`.
+- Nothing else matched. An empty result is therefore true for the whole root, unless a warning says that the search stopped early.
+
+The result says what happened in `warnings`:
+
+- `skipped generated folders: target, node_modules. Set all true to include them.` The matches are not complete for those folders. Repository metadata is not named, because almost every root has it. A folder that `exclude` removes at every depth, such as `**/target/**`, is not named either.
+- `nothing matched outside generated folders (target), so Atrium searched them too` The matches come from those folders.
+
+Atrium reads the ignore rules, not the Git index. A file that is committed inside an ignored build folder is also skipped. Atrium reads the global `core.excludesFile` setting, but not one that is set in the `.git/config` of a single repo.
+
+`grep-code` does not use these rules. It applies all ignore rules and a fixed list of folder names, and has no `all` option.
 
 ## Result shapes
 

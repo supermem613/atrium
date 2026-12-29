@@ -260,6 +260,10 @@ pub fn run_mcp_find_files(args: &[String]) -> Result<(), String> {
         perf = true;
         i += 1;
       }
+      "--all" => {
+        obj.insert("all".to_string(), json!(true));
+        i += 1;
+      }
       "--glob" => {
         let v = args
           .get(i + 1)
@@ -282,7 +286,7 @@ pub fn run_mcp_find_files(args: &[String]) -> Result<(), String> {
         i += 2;
       }
       "-h" | "--help" => {
-        println!("Usage: atrium mcp-find-files <root> [--glob PATTERN] [--exclude PATTERN] [--max N] [--perf]");
+        println!("Usage: atrium mcp-find-files <root> [--glob PATTERN] [--exclude PATTERN] [--max N] [--all] [--perf]");
         return Ok(());
       }
       other if other.starts_with('-') => return Err(format!("unknown option: {other}")),
@@ -309,6 +313,10 @@ pub fn run_mcp_grep(args: &[String], tool_name: &str) -> Result<(), String> {
     match args[i].as_str() {
       "--perf" => {
         perf = true;
+        i += 1;
+      }
+      "--all" if tool_name == "grep" => {
+        obj.insert("all".to_string(), json!(true));
         i += 1;
       }
       "--regex" => {
@@ -348,7 +356,8 @@ pub fn run_mcp_grep(args: &[String], tool_name: &str) -> Result<(), String> {
         i += 2;
       }
       "-h" | "--help" => {
-        println!("Usage: atrium mcp-{tool_name} <root> --query <patterns...> [--regex] [--glob PATTERN] [--exclude PATTERN] [--max N] [--perf]");
+        let all = if tool_name == "grep" { " [--all]" } else { "" };
+        println!("Usage: atrium mcp-{tool_name} <root> --query <patterns...> [--regex] [--glob PATTERN] [--exclude PATTERN] [--max N]{all} [--perf]");
         return Ok(());
       }
       other if other.starts_with('-') => return Err(format!("unknown option: {other}")),

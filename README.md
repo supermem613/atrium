@@ -2,7 +2,7 @@
 
 > Copilot CLI extension that supersedes built-in tool primitives with faster, more powerful versions out of the box.
 
-Atrium v3.0.0 is a native Rust MCP server and CLI binary (`atrium`) with an in-process parallel search engine, SIMD file reader, cached schema introspector, and zero Node.js server dependency. Its MCP server exposes eight tools:
+Atrium v3.1.0 is a native Rust MCP server and CLI binary (`atrium`) with an in-process parallel search engine, SIMD file reader, cached schema introspector, and zero Node.js server dependency. Its MCP server exposes eight tools:
 
 - `atrium.schema`: discover a tool's invocation shape by asking the tool itself.
 - `atrium.run`: run a named CLI or executable with structured args and JSON results.
@@ -141,6 +141,9 @@ repository metadata exclusions with repeated
 `--search-repository-exclude <pattern>`
 arguments on `atrium mcp-server`, `atrium-mcp`, or `atrium mcp-config`.
 Call-specific `exclude` patterns extend the configured defaults.
+`grep-code` also always skips `node_modules`, `dist`, `build`, `target`, `.next`,
+`coverage`, `.cache`, and `.copilot` directories. `grep` and `find-files` still
+search them.
 
 ```bash
 atrium mcp-config --surface core,read
@@ -197,9 +200,9 @@ atrium mcp-operation-cancel <operationId>
 
 ## Search MCP tools
 
-Atrium's MCP server exposes `find-files`, `grep`, and `grep-code` as first-class MCP tools backed by Atrium's in-process native search engine, which embeds ripgrep's crates. The addon is the only search engine, and search fails hard when no prebuilt addon is available for the platform. `grep` and `grep-code` take a `root` plus a `query` that is one pattern or an array of patterns to match any of; set `regex` true to treat the patterns as regular expressions instead of literal text, and pass an optional `path` to restrict a content search to a single file. `find-files` accepts `root` plus `glob`, `exclude`, and `max`, exposes `glob` for path discovery, and does not expose a `type` option. For positive globs, native search starts at their shared complete literal directory prefix when that prefix is safe beneath `root`; basename-only, absolute, parent-traversal, unsafe, or non-common patterns fall back to `root`. Filtering remains relative to the requested root, returned paths remain root-relative, and `all: true` still includes hidden, ignored, and vendor files. The native `max` option is the produced-result cap: the search stops after producing `max` matches or paths, truncation is surfaced in warnings, and `max` does not bound files visited or work for sparse or zero-match searches. Lower `max` is only useful when enough results are already being produced to reach the cap; otherwise narrow the query, glob, or path. There is no `find-code` tool; use `find-files` for path discovery.
+Atrium's MCP server exposes `find-files`, `grep`, and `grep-code` as first-class MCP tools backed by Atrium's in-process native search engine, which embeds ripgrep's crates. The addon is the only search engine, and search fails hard when no prebuilt addon is available for the platform. `grep` and `grep-code` take a `root` plus a `query` that is one pattern or an array of patterns to match any of; set `regex` true to treat the patterns as regular expressions instead of literal text, and pass an optional `path` to restrict a content search to a single file. `find-files` accepts `root` plus `glob`, `exclude`, `max`, and `all`, exposes `glob` for path discovery, and does not expose a `type` option. For positive globs, native search starts at their shared complete literal directory prefix when that prefix is safe beneath `root`; basename-only, absolute, parent-traversal, unsafe, or non-common patterns fall back to `root`. Filtering remains relative to the requested root, returned paths remain root-relative, and `all: true` includes generated folders. The native `max` option is the produced-result cap: the search stops after producing `max` matches or paths, truncation is surfaced in warnings, and `max` does not bound files visited or work for sparse or zero-match searches. Lower `max` is only useful when enough results are already being produced to reach the cap; otherwise narrow the query, glob, or path. There is no `find-code` tool; use `find-files` for path discovery.
 
-`grep` and `find-files` are unrestricted: they include hidden, gitignored, and vendor files such as `node_modules`. `grep-code` is ignore-aware and skips hidden, gitignored, and vendor files. Prefer `grep-code` for symbols, APIs, tests, command handlers, error strings, and docs related to code. Use `grep` for broad filesystem content or generated and dependency artifacts.
+`grep` and `find-files` include hidden and gitignored files. To keep generated files out of the results, two broad searches skip generated folders: every `find-files` call, and a `grep` call whose `glob` matches only code extensions, such as `**/*.rs` or `*.{ts,tsx}`. Skipped are `node_modules`, repository metadata, and build output such as `target/` when Git ignores it. `warnings` names the skipped build and vendor folders. Atrium searches them when `root` or `glob` names one, when nothing else matches, or when `all` is `true`. See [Generated folders](docs/search-primitives.md#generated-folders). `grep-code` is ignore-aware and skips hidden, gitignored, and vendor files. Prefer `grep-code` for symbols, APIs, tests, command handlers, error strings, and docs related to code. Use `grep` for broad filesystem content or generated and dependency artifacts.
 
 ```json
 {
@@ -310,7 +313,7 @@ The local `atrium mcp-run` debug command reissues `operation-wait` within the sa
 For performance checks:
 
 ```bash
-bun run benchmark -- --command node-version --iterations 15 --warmup 3
+cargo bench -p atrium-cli --bench verbs
 ```
 
 For the CLI-driven workflow for investigating a single MCP verb's performance, see [docs/perf.md](docs/perf.md).
@@ -357,7 +360,7 @@ bun run test:unit           # unit tests only
 bun run test:integration    # integration tests only
 # Filtered paths: bun run test -- "test/unit/foo.test.ts"
 # Do not pass suite paths to bare `bun test`; Bun treats them as its own filters.
-bun run benchmark           # compare direct, PowerShell-wrapped, and Atrium MCP calls
+cargo bench -p atrium-cli --bench verbs   # measure every MCP verb, see docs/perf.md
 bun run clean               # remove dist/
 ```
 
@@ -416,7 +419,6 @@ docs/
   read-primitive.md # MCP read contract and range behavior
   search-primitives.md # MCP search contract and result shapes
 scripts/
-  benchmark-atrium.mjs # Performance harness for direct vs PowerShell vs Atrium
 test/
   run.mjs             # Cross-platform parallel test runner (HOME-sandboxed)
   perf-budgets.json   # Per-test time budgets enforced by the runner

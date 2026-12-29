@@ -1083,14 +1083,7 @@ pub fn with_python_utf8_mode(tool: &str, args: &[String]) -> Vec<String> {
 pub fn terminate_owned_process_tree(pid: u32) {
   #[cfg(windows)]
   {
-    use std::os::windows::process::CommandExt;
-    let _ = Command::new("taskkill.exe")
-      .args(["/PID", &pid.to_string(), "/T", "/F"])
-      .stdin(Stdio::null())
-      .stdout(Stdio::null())
-      .stderr(Stdio::null())
-      .creation_flags(CREATE_NO_WINDOW)
-      .status();
+    crate::platform_ffi::terminate_windows_process_tree(pid);
   }
 
   #[cfg(unix)]
@@ -1407,6 +1400,35 @@ mod tests {
       "-Xutf8=1".to_string(),
       "script.py".to_string()
     ]));
+  }
+
+  #[cfg(windows)]
+  #[test]
+  fn cancel_ends_grandchildren_that_hold_the_output_pipe() {
+    let dir = env::temp_dir().join(format!("atrium-cancel-tree-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).expect("create dir");
+    let script = dir.join("tree.cmd");
+    fs::write(&script, "@ping -n 60 127.0.0.1\r\n").expect("write script");
+    let running = start_executable_run(
+      &RunExecutableInput {
+        tool: script.to_string_lossy().into_owned(),
+        ..Default::default()
+      },
+      StartExecutableRunOptions::default(),
+    )
+    .expect("start");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while running.progress().stdout_bytes == 0 && Instant::now() < deadline {
+      thread::sleep(Duration::from_millis(5));
+    }
+    assert!(running.progress().stdout_bytes > 0, "ping did not start");
+
+    running.cancel();
+    // The run can only finish after ping, the grandchild, closes the inherited stdout pipe.
+    let result = running.try_result().expect("cancel must end the whole process tree");
+    assert_eq!(result.metrics.cancelled, Some(true));
+    let _ = fs::remove_dir_all(&dir);
   }
 
   #[test]

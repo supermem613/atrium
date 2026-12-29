@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use ignore::{WalkBuilder, WalkState};
@@ -9,6 +9,7 @@ use crate::search::common::{
   adaptive_walk_threads, build_overrides, configure_ignore, normalize_glob_separators,
   relative_display, safe_walk_root, SharedControl, DEADLINE_CHECK_STRIDE,
 };
+use crate::search::narrow::Narrower;
 use crate::search::SearchMetrics;
 
 #[derive(Debug, Clone)]
@@ -22,6 +23,8 @@ pub struct FilesSearchOptions {
   pub perf: bool,
   pub root_is_file: bool,
   pub root_name: Option<String>,
+  /// Skips generated folders. `None` searches every folder that the other options allow.
+  pub narrow: Option<Arc<Narrower>>,
 }
 
 #[derive(Debug, Clone)]
@@ -69,6 +72,9 @@ pub fn search_files(options: &FilesSearchOptions) -> Result<FilesSearchOutcome, 
   let mut builder = WalkBuilder::new(&walk_root);
   builder.overrides(overrides);
   configure_ignore(&mut builder, options.all);
+  if let Some(narrow) = &options.narrow {
+    narrow.attach(&mut builder);
+  }
 
   let threads = if options.root_is_file {
     1

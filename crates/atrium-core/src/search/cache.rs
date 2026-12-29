@@ -1,14 +1,17 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::OsString;
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::sinks::UTF8;
 use grep_searcher::SearcherBuilder;
+use ignore::gitignore::gitconfig_excludes_path;
 use ignore::overrides::OverrideBuilder;
 use memchr::memmem;
 
@@ -21,12 +24,24 @@ use crate::search::content::{
 };
 use crate::search::files::{search_files, FilesSearchOptions, FilesSearchOutcome};
 use crate::search::lanes::classify_lane;
+use crate::search::narrow::Narrower;
+use crate::search::rules::{git_exclude_file, ignore_file_state, mtime_nanos};
 use crate::search::SearchMetrics;
 
 const MAX_CACHED_ROOTS: usize = 8;
 const MAX_CACHED_FILES_PER_ROOT: usize = 25_000;
 const MAX_CACHED_FILE_BYTES: u64 = 2 * 1024 * 1024;
+#[cfg(not(test))]
 const MAX_TOTAL_CACHE_BYTES: usize = 128 * 1024 * 1024;
+/// Small in tests, so that the test of the limit does not write 128 MB.
+#[cfg(test)]
+const MAX_TOTAL_CACHE_BYTES: usize = 4 * 1024 * 1024;
+/// Files up to this size, which includes most source files, are still read in one call.
+const BINARY_PROBE_BYTES: u64 = 64 * 1024;
+/// How long a root that cannot be cached goes straight to the uncached search. A failed build
+/// costs as much as a search (19 ms on a 150 MB root), so one retry in this interval is cheap, and
+/// a root that shrinks below the limits becomes cacheable again.
+const UNCACHEABLE_RETRY_AFTER: Duration = Duration::from_secs(300);
 
 #[derive(Clone)]
 struct CachedFileEntry {
@@ -38,6 +53,22 @@ struct CachedFileEntry {
   content: Option<Arc<Vec<u8>>>,
 }
 
+#[derive(Clone, Copy)]
+enum KnownChild {
+  Dir,
+  File(usize),
+  IgnoredDir,
+  IgnoredFile,
+  /// An entry from `RULE_NAMES` that was there when the tree was built.
+  Rules,
+}
+
+/// Entries that can carry ignore rules. A new one in a known directory changes what is ignored.
+const RULE_NAMES: [&str; 3] = [".gitignore", ".ignore", ".git"];
+
+/// The known children of each entry in `CachedTree::dirs`, by name and in the same order.
+type ChildIndex = Vec<HashMap<OsString, KnownChild>>;
+
 #[derive(Clone)]
 struct CachedTree {
   root: PathBuf,
@@ -48,12 +79,65 @@ struct CachedTree {
   ignore_files: Vec<(PathBuf, u64, u128)>,
   total_bytes: usize,
   contents_loaded: bool,
+  /// Built on the first revalidation and shared by later copies of the tree. The set of paths and
+  /// their positions only change in a rebuild, which starts with an empty cell.
+  children: Arc<OnceLock<ChildIndex>>,
+  /// Entries on disk that the ignore rules keep out of the tree. Without them, each revalidation
+  /// would take an ignored file for a new one and rebuild the tree. In a narrowed tree these are the
+  /// skipped folders.
+  ignored: Vec<IgnoredEntry>,
+  rule_entries: Vec<PathBuf>,
+  /// The global excludes file that the Git config selected when the tree was built.
+  global_excludes: Option<PathBuf>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct IgnoredEntry {
+  path: PathBuf,
+  is_dir: bool,
+}
+
+impl CachedTree {
+  fn children(&self) -> &ChildIndex {
+    self.children.get_or_init(|| {
+      let positions: HashMap<&Path, usize> = self
+        .dirs
+        .iter()
+        .enumerate()
+        .map(|(i, dir)| (dir.as_path(), i))
+        .collect();
+      let mut index: ChildIndex = self.dirs.iter().map(|_| HashMap::new()).collect();
+      let dirs = self.dirs.iter().map(|dir| (dir, KnownChild::Dir));
+      let files = self
+        .files
+        .iter()
+        .enumerate()
+        .map(|(i, file)| (&file.abs_path, KnownChild::File(i)));
+      let ignored = self.ignored.iter().map(|entry| {
+        let child = if entry.is_dir {
+          KnownChild::IgnoredDir
+        } else {
+          KnownChild::IgnoredFile
+        };
+        (&entry.path, child)
+      });
+      let rules = self.rule_entries.iter().map(|path| (path, KnownChild::Rules));
+      for (path, child) in dirs.chain(files).chain(ignored).chain(rules) {
+        let parent = path.parent().and_then(|parent| positions.get(parent));
+        if let (Some(&parent), Some(name)) = (parent, path.file_name()) {
+          index[parent].insert(name.to_os_string(), child);
+        }
+      }
+      index
+    })
+  }
 }
 
 #[derive(Hash, PartialEq, Eq, Clone)]
 struct TreeCacheKey {
   root: PathBuf,
   all: bool,
+  narrow: bool,
   base_excludes: Vec<String>,
 }
 
@@ -61,6 +145,9 @@ struct SessionSearchCache {
   trees: HashMap<TreeCacheKey, Arc<CachedTree>>,
   order: VecDeque<TreeCacheKey>,
   total_bytes: usize,
+  /// Roots over the cache limits, keyed with whether the failed build loaded file contents.
+  /// A root can be too large to cache with contents and still be cacheable without them.
+  uncacheable: HashMap<(TreeCacheKey, bool), Instant>,
 }
 
 impl SessionSearchCache {
@@ -69,11 +156,26 @@ impl SessionSearchCache {
       trees: HashMap::with_capacity(MAX_CACHED_ROOTS),
       order: VecDeque::with_capacity(MAX_CACHED_ROOTS),
       total_bytes: 0,
+      uncacheable: HashMap::new(),
     }
   }
 
   fn get(&self, key: &TreeCacheKey) -> Option<Arc<CachedTree>> {
     self.trees.get(key).cloned()
+  }
+
+  fn is_uncacheable(&self, key: &TreeCacheKey, load_content: bool) -> bool {
+    self
+      .uncacheable
+      .get(&(key.clone(), load_content))
+      .is_some_and(|marked| marked.elapsed() < UNCACHEABLE_RETRY_AFTER)
+  }
+
+  fn mark_uncacheable(&mut self, key: TreeCacheKey, load_content: bool) {
+    self
+      .uncacheable
+      .retain(|_, marked| marked.elapsed() < UNCACHEABLE_RETRY_AFTER);
+    self.uncacheable.insert((key, load_content), Instant::now());
   }
 
   fn put(&mut self, key: TreeCacheKey, tree: Arc<CachedTree>) {
@@ -108,6 +210,7 @@ pub fn clear_session_search_cache() {
     cache.trees.clear();
     cache.order.clear();
     cache.total_bytes = 0;
+    cache.uncacheable.clear();
   }
 }
 
@@ -145,28 +248,18 @@ pub fn search_content_cached(
   }
 
   let key = TreeCacheKey {
-    root: canonical_root.clone(),
+    root: canonical_root,
     all: options.all,
+    narrow: options.narrow.is_some(),
     base_excludes: base_excludes.to_vec(),
   };
 
-  let existing = global_search_cache()
-    .lock()
-    .ok()
-    .and_then(|cache| cache.get(&key));
-
   let start = Instant::now();
-  let tree = match obtain_fresh_tree(
-    existing,
-    key,
-    &canonical_root,
-    options.all,
-    base_excludes,
-    true,
-  ) {
+  let tree = match obtain_fresh_tree(key, true) {
     Some(tree) => tree,
     None => return search_content(options),
   };
+  report_skipped(&tree, &options.narrow);
 
   scan_cached_tree_content(&tree, options, start)
 }
@@ -195,54 +288,75 @@ pub fn search_files_cached(
   }
 
   let key = TreeCacheKey {
-    root: canonical_root.clone(),
+    root: canonical_root,
     all: options.all,
+    narrow: options.narrow.is_some(),
     base_excludes: base_excludes.to_vec(),
   };
 
-  let existing = global_search_cache()
-    .lock()
-    .ok()
-    .and_then(|cache| cache.get(&key));
-
   let start = Instant::now();
-  let tree = match obtain_fresh_tree(
-    existing,
-    key,
-    &canonical_root,
-    options.all,
-    base_excludes,
-    false,
-  ) {
+  let tree = match obtain_fresh_tree(key, false) {
     Some(tree) => tree,
     None => return search_files(options),
   };
+  report_skipped(&tree, &options.narrow);
 
   scan_cached_tree_files(&tree, options, start)
 }
 
-fn obtain_fresh_tree(
+fn report_skipped(tree: &CachedTree, narrow: &Option<Arc<Narrower>>) {
+  if let Some(narrow) = narrow {
+    narrow.set_skipped_dirs(tree.ignored.iter().map(|entry| entry.path.clone()).collect());
+  }
+}
+
+/// Returns `None` when the root cannot be cached and the caller must search it directly.
+fn obtain_fresh_tree(key: TreeCacheKey, load_content: bool) -> Option<Arc<CachedTree>> {
+  let existing = {
+    let cache = global_search_cache().lock().ok()?;
+    if cache.is_uncacheable(&key, load_content) {
+      return None;
+    }
+    cache.get(&key)
+  };
+  let tree = refresh_or_build_tree(existing, key.clone(), load_content);
+  if tree.is_none() {
+    if let Ok(mut cache) = global_search_cache().lock() {
+      cache.mark_uncacheable(key, load_content);
+    }
+  }
+  tree
+}
+
+fn refresh_or_build_tree(
   existing: Option<Arc<CachedTree>>,
   key: TreeCacheKey,
-  canonical_root: &Path,
-  all: bool,
-  base_excludes: &[String],
   load_content: bool,
 ) -> Option<Arc<CachedTree>> {
+  let build = || build_cached_tree_parallel(&key, load_content);
   let (tree, should_store) = match existing {
     Some(cached) => match revalidate_cached_tree(&cached) {
       RevalidateOutcome::Fresh(same) => (same, false),
       RevalidateOutcome::Updated(updated) => (updated, true),
-      RevalidateOutcome::NeedsRebuild => {
-        let rebuilt =
-          build_cached_tree_parallel(canonical_root, all, base_excludes, load_content)?;
+      // An `all` tree has no ignore rules. The new walk itself reports the folders it skipped.
+      RevalidateOutcome::NeedsRebuild { .. } if key.all => (build()?, true),
+      RevalidateOutcome::NeedsRebuild { maybe_ignored } => {
+        let mut rebuilt = build()?;
+        let mut ignored = confirm_ignored(&rebuilt, maybe_ignored);
+        // One walk can miss a file that an editor replaces at that moment. A second walk must also
+        // leave out each new entry before the tree remembers it as ignored.
+        if ignored.iter().any(|entry| !cached.ignored.contains(entry)) {
+          rebuilt = build()?;
+          ignored = confirm_ignored(&rebuilt, ignored);
+        }
+        if let Some(tree) = Arc::get_mut(&mut rebuilt) {
+          tree.ignored = ignored;
+        }
         (rebuilt, true)
       }
     },
     None => {
-      let built =
-        build_cached_tree_parallel(canonical_root, all, base_excludes, load_content)?;
-      (built, true)
+      (build()?, true)
     }
   };
 
@@ -266,15 +380,35 @@ fn obtain_fresh_tree(
 enum RevalidateOutcome {
   Fresh(Arc<CachedTree>),
   Updated(Arc<CachedTree>),
-  NeedsRebuild,
+  /// `maybe_ignored` holds entries that were on disk but not in the old tree.
+  NeedsRebuild { maybe_ignored: Vec<IgnoredEntry> },
 }
 
-fn build_cached_tree_parallel(
-  canonical_root: &Path,
-  all: bool,
-  base_excludes: &[String],
-  load_content: bool,
-) -> Option<Arc<CachedTree>> {
+/// Keeps the candidates that a new walk left out. Each one was on disk before the walk, so if it is
+/// still there with the same type, the ignore rules excluded it. A path that is gone now is not
+/// kept, because a later file with that name must count as new.
+fn confirm_ignored(tree: &CachedTree, candidates: Vec<IgnoredEntry>) -> Vec<IgnoredEntry> {
+  if candidates.is_empty() {
+    return candidates;
+  }
+  let dirs = tree.dirs.iter().map(PathBuf::as_path);
+  let files = tree.files.iter().map(|file| file.abs_path.as_path());
+  let included: HashSet<&Path> = dirs.chain(files).collect();
+  candidates
+    .into_iter()
+    .filter(|entry| {
+      !included.contains(entry.path.as_path())
+        && fs::symlink_metadata(&entry.path).is_ok_and(|m| m.is_dir() == entry.is_dir)
+    })
+    .collect()
+}
+
+fn build_cached_tree_parallel(key: &TreeCacheKey, load_content: bool) -> Option<Arc<CachedTree>> {
+  let TreeCacheKey { root, all, narrow, base_excludes } = key;
+  let (canonical_root, all) = (root.as_path(), *all);
+  // Read before the walk, so that a later change counts as a change.
+  let global_excludes = gitconfig_excludes_path();
+  let narrower = narrow.then(|| Arc::new(Narrower::default()));
   let mut overrides = OverrideBuilder::new(canonical_root);
   for exclude in base_excludes {
     let normalized = if exclude.starts_with('!') {
@@ -297,10 +431,14 @@ fn build_cached_tree_parallel(
     .require_git(false)
     .overrides(built_overrides)
     .threads(adaptive_walk_threads(canonical_root));
+  if let Some(narrower) = &narrower {
+    narrower.attach(&mut builder);
+  }
 
   let shared_files = Arc::new(Mutex::new(Vec::<CachedFileEntry>::new()));
   let shared_dirs = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
   let shared_ignores = Arc::new(Mutex::new(Vec::<(PathBuf, u64, u128)>::new()));
+  let shared_rules = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
   let shared_bytes = Arc::new(AtomicUsize::new(0));
   let shared_count = Arc::new(AtomicUsize::new(0));
   let overflowed = Arc::new(AtomicBool::new(false));
@@ -309,6 +447,7 @@ fn build_cached_tree_parallel(
     let shared_files = Arc::clone(&shared_files);
     let shared_dirs = Arc::clone(&shared_dirs);
     let shared_ignores = Arc::clone(&shared_ignores);
+    let shared_rules = Arc::clone(&shared_rules);
     let shared_bytes = Arc::clone(&shared_bytes);
     let shared_count = Arc::clone(&shared_count);
     let overflowed = Arc::clone(&overflowed);
@@ -365,10 +504,19 @@ fn build_cached_tree_parallel(
       let path = entry.path().to_path_buf();
       if ft.is_dir() {
         if !all {
-          for name in [".gitignore", ".ignore"] {
-            let ign = path.join(name);
-            if let Ok(m) = fs::metadata(&ign) {
-              flusher.ignores.push((ign, m.len(), mtime_nanos(&m)));
+          for name in RULE_NAMES {
+            let entry = path.join(name);
+            if fs::symlink_metadata(&entry).is_err() {
+              continue;
+            }
+            let rules = if name == ".git" {
+              git_exclude_file(&path)
+            } else {
+              entry.clone()
+            };
+            flusher.ignores.push(ignore_file_state(rules));
+            if let Ok(mut guard) = shared_rules.lock() {
+              guard.push(entry);
             }
           }
         }
@@ -394,8 +542,8 @@ fn build_cached_tree_parallel(
       let lane = classify_lane(&path);
 
       let content = if load_content && size <= MAX_CACHED_FILE_BYTES {
-        match fs::read(&path) {
-          Ok(raw) if memchr::memchr(0, &raw).is_none() => {
+        match read_text(&path, size) {
+          Ok(Some(raw)) => {
             let new_total = shared_bytes.fetch_add(raw.len(), Ordering::Relaxed) + raw.len();
             if new_total > MAX_TOTAL_CACHE_BYTES {
               overflowed.store(true, Ordering::Relaxed);
@@ -429,7 +577,17 @@ fn build_cached_tree_parallel(
   let mut files = Arc::try_unwrap(shared_files).ok()?.into_inner().ok()?;
   files.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
   let dirs = Arc::try_unwrap(shared_dirs).ok()?.into_inner().ok()?;
-  let ignore_files = Arc::try_unwrap(shared_ignores).ok()?.into_inner().ok()?;
+  let mut ignore_files = Arc::try_unwrap(shared_ignores).ok()?.into_inner().ok()?;
+  if !all {
+    ignore_files.extend(outer_ignore_files(canonical_root));
+  }
+  let mut ignored = Vec::new();
+  if let Some(narrower) = &narrower {
+    ignore_files.extend(narrower.rule_states());
+    let skipped = narrower.skipped_dirs().into_iter();
+    ignored.extend(skipped.map(|path| IgnoredEntry { path, is_dir: true }));
+  }
+  let rule_entries = Arc::try_unwrap(shared_rules).ok()?.into_inner().ok()?;
   let total_bytes = shared_bytes.load(Ordering::Acquire);
 
   Some(Arc::new(CachedTree {
@@ -441,7 +599,22 @@ fn build_cached_tree_parallel(
     ignore_files,
     total_bytes,
     contents_loaded: load_content,
+    children: Arc::new(OnceLock::new()),
+    ignored,
+    rule_entries,
+    global_excludes,
   }))
+}
+
+/// Ignore files that apply to the root but are not in a walked directory. An edit to one of them can
+/// bring back an entry that the tree remembers as ignored.
+fn outer_ignore_files(root: &Path) -> Vec<(PathBuf, u64, u128)> {
+  let parents = root.ancestors().skip(1);
+  parents
+    .flat_map(|dir| [dir.join(".gitignore"), dir.join(".ignore"), git_exclude_file(dir)])
+    .chain(gitconfig_excludes_path())
+    .map(ignore_file_state)
+    .collect()
 }
 
 fn hydrate_tree_contents(tree: &CachedTree) -> Option<Arc<CachedTree>> {
@@ -467,8 +640,8 @@ fn hydrate_tree_contents(tree: &CachedTree) -> Option<Arc<CachedTree>> {
           let mut local_total = 0usize;
           for (local_idx, file) in chunk.iter().enumerate() {
             let content = if file.size <= MAX_CACHED_FILE_BYTES {
-              match fs::read(&file.abs_path) {
-                Ok(raw) if memchr::memchr(0, &raw).is_none() => {
+              match read_text(&file.abs_path, file.size) {
+                Ok(Some(raw)) => {
                   match local_total.checked_add(raw.len()) {
                     Some(updated) if updated <= MAX_TOTAL_CACHE_BYTES => {
                       local_total = updated;
@@ -520,29 +693,34 @@ fn hydrate_tree_contents(tree: &CachedTree) -> Option<Arc<CachedTree>> {
     ignore_files: tree.ignore_files.clone(),
     total_bytes,
     contents_loaded: true,
+    children: Arc::clone(&tree.children),
+    ignored: tree.ignored.clone(),
+    rule_entries: tree.rule_entries.clone(),
+    global_excludes: tree.global_excludes.clone(),
   }))
 }
 
-type DirRevalidateChunk = Result<(usize, Vec<(usize, u64, u128)>), ()>;
+#[derive(Default)]
+struct DirChanges {
+  seen: usize,
+  skipped: usize,
+  modified: Vec<(usize, u64, u128)>,
+  unknown: Vec<IgnoredEntry>,
+}
+
+type DirRevalidateChunk = Result<DirChanges, ()>;
 
 fn revalidate_cached_tree(tree: &Arc<CachedTree>) -> RevalidateOutcome {
-  if !tree.all {
-    for (ign_path, expected_size, expected_mtime) in &tree.ignore_files {
-      match fs::metadata(ign_path) {
-        Ok(m) if m.len() == *expected_size && mtime_nanos(&m) == *expected_mtime => {}
-        _ => return RevalidateOutcome::NeedsRebuild,
-      }
-    }
+  // If the rules changed, nothing that is known about ignored entries still holds.
+  let rules_changed = tree.ignore_files.iter().any(|known| ignore_file_state(known.0.clone()) != *known)
+    || (!tree.ignore_files.is_empty() && gitconfig_excludes_path() != tree.global_excludes);
+  if rules_changed {
+    return RevalidateOutcome::NeedsRebuild {
+      maybe_ignored: Vec::new(),
+    };
   }
 
-  let known_dirs: HashSet<&PathBuf> = tree.dirs.iter().collect();
-  let known_files: HashMap<&PathBuf, usize> = tree
-    .files
-    .iter()
-    .enumerate()
-    .map(|(i, f)| (&f.abs_path, i))
-    .collect();
-
+  let children = tree.children();
   let num_dirs = tree.dirs.len();
   let worker_count = thread::available_parallelism()
     .map(|n| n.get())
@@ -554,32 +732,43 @@ fn revalidate_cached_tree(tree: &Arc<CachedTree>) -> RevalidateOutcome {
   let mut needs_rebuild = false;
   let mut modified_indices: Vec<(usize, u64, u128)> = Vec::new();
   let mut seen_count = 0usize;
+  let mut skipped_count = 0usize;
+  let mut unknown: Vec<IgnoredEntry> = Vec::new();
 
   let results: Vec<DirRevalidateChunk> = thread::scope(|scope| {
     let mut handles = Vec::with_capacity(worker_count);
-    for dir_chunk in tree.dirs.chunks(chunk_size.max(1)) {
-      let known_dirs = &known_dirs;
-      let known_files = &known_files;
+    let chunks = tree
+      .dirs
+      .chunks(chunk_size.max(1))
+      .zip(children.chunks(chunk_size.max(1)));
+    for (dir_chunk, child_chunk) in chunks {
       let all = tree.all;
       let files_ref = &tree.files;
 
       handles.push(scope.spawn(move || -> DirRevalidateChunk {
-        let mut local_seen = 0usize;
-        let mut local_modified = Vec::new();
+        let mut local = DirChanges::default();
 
-        for dir in dir_chunk {
+        for (dir, known) in dir_chunk.iter().zip(child_chunk) {
           let read_dir = fs::read_dir(dir).map_err(|_| ())?;
           for entry_res in read_dir {
             let entry = entry_res.map_err(|_| ())?;
-            let path = entry.path();
+            let name = entry.file_name();
+            if !all
+              && RULE_NAMES.iter().any(|rule| name == *rule)
+              && !matches!(known.get(&name), Some(KnownChild::Rules))
+            {
+              return Err(());
+            }
             let ft = entry.file_type().map_err(|_| ())?;
 
             if ft.is_dir() {
-              if !known_dirs.contains(&path) {
+              if matches!(known.get(&name), Some(KnownChild::IgnoredDir)) {
+                local.skipped += 1;
+              }
+              if !matches!(known.get(&name), Some(KnownChild::Dir | KnownChild::IgnoredDir)) {
                 if all {
                   return Err(());
                 }
-                let name = entry.file_name();
                 let name_str = name.to_string_lossy();
                 if !matches!(
                   name_str.as_ref(),
@@ -595,7 +784,10 @@ fn revalidate_cached_tree(tree: &Arc<CachedTree>) -> RevalidateOutcome {
                     | "target"
                 ) && !name_str.starts_with('.')
                 {
-                  return Err(());
+                  local.unknown.push(IgnoredEntry {
+                    path: entry.path(),
+                    is_dir: true,
+                  });
                 }
               }
               continue;
@@ -605,26 +797,31 @@ fn revalidate_cached_tree(tree: &Arc<CachedTree>) -> RevalidateOutcome {
               continue;
             }
 
-            if let Some(&idx) = known_files.get(&path) {
-              local_seen += 1;
+            if let Some(&KnownChild::File(idx)) = known.get(&name) {
+              local.seen += 1;
               let meta = entry.metadata().map_err(|_| ())?;
               let sz = meta.len();
               let mt = mtime_nanos(&meta);
               let prev = &files_ref[idx];
               if prev.size != sz || prev.mtime_nanos != mt {
-                local_modified.push((idx, sz, mt));
+                local.modified.push((idx, sz, mt));
               }
             } else {
-              let name = entry.file_name();
               let name_str = name.to_string_lossy();
-              if all || !name_str.starts_with('.') {
+              if all {
                 return Err(());
+              }
+              if !name_str.starts_with('.') && !matches!(known.get(&name), Some(KnownChild::IgnoredFile)) {
+                local.unknown.push(IgnoredEntry {
+                  path: entry.path(),
+                  is_dir: false,
+                });
               }
             }
           }
         }
 
-        Ok((local_seen, local_modified))
+        Ok(local)
       }));
     }
 
@@ -636,9 +833,11 @@ fn revalidate_cached_tree(tree: &Arc<CachedTree>) -> RevalidateOutcome {
 
   for res in results {
     match res {
-      Ok((count, mods)) => {
-        seen_count += count;
-        modified_indices.extend(mods);
+      Ok(changes) => {
+        seen_count += changes.seen;
+        skipped_count += changes.skipped;
+        modified_indices.extend(changes.modified);
+        unknown.extend(changes.unknown);
       }
       Err(()) => {
         needs_rebuild = true;
@@ -647,8 +846,13 @@ fn revalidate_cached_tree(tree: &Arc<CachedTree>) -> RevalidateOutcome {
     }
   }
 
-  if needs_rebuild || seen_count != tree.files.len() {
-    return RevalidateOutcome::NeedsRebuild;
+  // A narrowed search reports its skipped folders, so a deleted one must not stay in the list.
+  needs_rebuild |= tree.all && skipped_count != tree.ignored.len();
+  if needs_rebuild || seen_count != tree.files.len() || !unknown.is_empty() {
+    unknown.extend(tree.ignored.iter().cloned());
+    return RevalidateOutcome::NeedsRebuild {
+      maybe_ignored: unknown,
+    };
   }
 
   if modified_indices.is_empty() {
@@ -666,8 +870,8 @@ fn revalidate_cached_tree(tree: &Arc<CachedTree>) -> RevalidateOutcome {
         total_bytes = total_bytes.saturating_sub(old.len());
       }
       entry.content = if sz <= MAX_CACHED_FILE_BYTES {
-        match fs::read(&entry.abs_path) {
-          Ok(raw) if memchr::memchr(0, &raw).is_none() => {
+        match read_text(&entry.abs_path, sz) {
+          Ok(Some(raw)) => {
             total_bytes += raw.len();
             Some(Arc::new(raw))
           }
@@ -691,6 +895,10 @@ fn revalidate_cached_tree(tree: &Arc<CachedTree>) -> RevalidateOutcome {
     ignore_files: tree.ignore_files.clone(),
     total_bytes,
     contents_loaded: tree.contents_loaded,
+    children: Arc::clone(&tree.children),
+    ignored: tree.ignored.clone(),
+    rule_entries: tree.rule_entries.clone(),
+    global_excludes: tree.global_excludes.clone(),
   }))
 }
 
@@ -1028,19 +1236,34 @@ fn scan_cached_tree_content(
   })
 }
 
-fn mtime_nanos(meta: &fs::Metadata) -> u128 {
-  meta
-    .modified()
-    .ok()
-    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-    .map(|d| d.as_nanos())
-    .unwrap_or(0)
+/// Reads a file for the content cache. Returns `None` for a binary file, which is one that has a
+/// NUL byte anywhere. Most binary files have one in the first block, so the rest is not read.
+fn read_text(path: &Path, size: u64) -> io::Result<Option<Vec<u8>>> {
+  let mut file = fs::File::open(path)?;
+  let mut raw = Vec::with_capacity(size as usize + 1);
+  if size > BINARY_PROBE_BYTES {
+    file.by_ref().take(BINARY_PROBE_BYTES).read_to_end(&mut raw)?;
+    if memchr::memchr(0, &raw).is_some() {
+      return Ok(None);
+    }
+  }
+  let probed = raw.len();
+  file.read_to_end(&mut raw)?;
+  Ok(memchr::memchr(0, &raw[probed..]).is_none().then_some(raw))
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
   use uuid::Uuid;
+
+  /// The cache is global to the process, and tests clear it, so cache tests run one at a time.
+  fn exclusive_cache() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_session_search_cache();
+    guard
+  }
 
   fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("atrium-search-cache-{name}-{}", Uuid::new_v4()));
@@ -1050,7 +1273,7 @@ mod tests {
 
   #[test]
   fn cached_search_detects_edits_and_new_files_immediately() {
-    clear_session_search_cache();
+    let _cache = exclusive_cache();
     let dir = temp_dir("fresh");
     let f1 = dir.join("alpha.rs");
     fs::write(&f1, "fn hello() {}\n").expect("write");
@@ -1071,6 +1294,7 @@ mod tests {
       root_is_file: false,
       root_name: None,
       priority_lanes: true,
+      narrow: None,
     };
 
     let first = search_content_cached(&req, &[]).expect("first");
@@ -1093,8 +1317,203 @@ mod tests {
   }
 
   #[test]
+  fn root_over_the_byte_limit_is_marked_once_and_edits_stay_visible() {
+    let _cache = exclusive_cache();
+    let dir = temp_dir("oversize");
+    let body = "x".repeat(MAX_CACHED_FILE_BYTES as usize);
+    for i in 0..=(MAX_TOTAL_CACHE_BYTES / body.len()) {
+      fs::write(dir.join(format!("part{i}.txt")), &body).expect("write part");
+    }
+    let key = TreeCacheKey {
+      root: fs::canonicalize(&dir).expect("canonical root"),
+      all: true,
+      narrow: false,
+      base_excludes: Vec::new(),
+    };
+    assert!(obtain_fresh_tree(key.clone(), true).is_none());
+    let marked = |load_content| {
+      global_search_cache()
+        .lock()
+        .expect("cache")
+        .is_uncacheable(&key, load_content)
+    };
+    assert!(marked(true));
+    assert!(!marked(false), "a metadata-only tree must stay cacheable");
+    assert!(obtain_fresh_tree(key.clone(), false).is_some());
+
+    let request = ContentSearchOptions {
+      root: dir.clone(),
+      query: "NEW_NEEDLE".to_string(),
+      regex: false,
+      all: true,
+      globs: None,
+      excludes: None,
+      type_defs: None,
+      type_select: None,
+      type_negate: None,
+      max: Some(5),
+      timeout_ms: Some(10_000),
+      perf: false,
+      root_is_file: false,
+      root_name: None,
+      priority_lanes: true,
+      narrow: None,
+    };
+    assert!(search_content_cached(&request, &[]).expect("search").matches.is_empty());
+    fs::write(dir.join("added.txt"), "NEW_NEEDLE\n").expect("write");
+    let found = search_content_cached(&request, &[]).expect("search").matches;
+    assert_eq!(found.len(), 1);
+    let _ = fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn read_text_keeps_whole_text_and_rejects_a_nul_at_any_position() {
+    let dir = temp_dir("read-text");
+    let path = dir.join("sample");
+    let probe = BINARY_PROBE_BYTES as usize;
+    for len in [0, 1, probe, probe + 1, 3 * probe] {
+      let text = vec![b'a'; len];
+      fs::write(&path, &text).expect("write text");
+      let read = read_text(&path, len as u64).expect("read text");
+      assert_eq!(read.as_deref(), Some(text.as_slice()), "length {len}");
+      for nul_at in [0, probe - 1, probe, len.saturating_sub(1)] {
+        if nul_at < len {
+          let mut binary = text.clone();
+          binary[nul_at] = 0;
+          fs::write(&path, &binary).expect("write binary");
+          let read = read_text(&path, len as u64).expect("read binary");
+          assert_eq!(read, None, "length {len}, NUL at {nul_at}");
+        }
+      }
+    }
+    let _ = fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn gitignored_entries_do_not_force_a_rebuild_and_stay_exact() {
+    let _cache = exclusive_cache();
+    let dir = temp_dir("ignored");
+    fs::write(dir.join(".gitignore"), "*.log\nout/\n").expect("write");
+    fs::write(dir.join("a.rs"), "NEEDLE\n").expect("write");
+    fs::write(dir.join("b.log"), "NEEDLE\n").expect("write");
+    fs::create_dir_all(dir.join("out")).expect("create out");
+    fs::write(dir.join("out/c.rs"), "NEEDLE\n").expect("write");
+    let key = TreeCacheKey {
+      root: fs::canonicalize(&dir).expect("canonical root"),
+      all: false,
+      narrow: false,
+      base_excludes: Vec::new(),
+    };
+    let refresh = || obtain_fresh_tree(key.clone(), true).expect("tree");
+    let names = |tree: &CachedTree| -> Vec<String> {
+      tree.files.iter().map(|f| f.rel_path.clone()).collect()
+    };
+
+    refresh();
+    let learned = refresh();
+    let reused = refresh();
+    assert!(Arc::ptr_eq(&learned, &reused), "an unchanged tree must be reused");
+    assert_eq!(names(&reused), ["a.rs"]);
+
+    // A file that is not ignored must appear at once, also when an ignored one arrives with it.
+    fs::write(dir.join("d.rs"), "NEEDLE\n").expect("write");
+    fs::write(dir.join("e.log"), "NEEDLE\n").expect("write");
+    assert_eq!(names(&refresh()), ["a.rs", "d.rs"]);
+
+    // "out/" only matches a directory, so a file with that name is not ignored.
+    fs::remove_dir_all(dir.join("out")).expect("remove out");
+    fs::write(dir.join("out"), "NEEDLE\n").expect("write");
+    assert_eq!(names(&refresh()), ["a.rs", "d.rs", "out"]);
+
+    // New ignore rules must bring back files that the old rules hid.
+    fs::write(dir.join(".gitignore"), "out\n").expect("write");
+    assert_eq!(names(&refresh()), ["a.rs", "b.log", "d.rs", "e.log"]);
+    let _ = fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn an_edit_to_a_parent_ignore_file_brings_back_hidden_files() {
+    let _cache = exclusive_cache();
+    let dir = temp_dir("parent-ignore");
+    let root = dir.join("root");
+    fs::create_dir_all(&root).expect("create root");
+    fs::write(dir.join(".gitignore"), "*.log\n").expect("write");
+    fs::write(root.join("a.rs"), "NEEDLE\n").expect("write");
+    fs::write(root.join("b.log"), "NEEDLE\n").expect("write");
+    let key = TreeCacheKey {
+      root: fs::canonicalize(&root).expect("canonical root"),
+      all: false,
+      narrow: false,
+      base_excludes: Vec::new(),
+    };
+    let count = || obtain_fresh_tree(key.clone(), true).expect("tree").files.len();
+    assert_eq!([count(), count(), count()], [1, 1, 1]);
+    fs::write(dir.join(".gitignore"), "\n").expect("edit");
+    assert_eq!(count(), 2);
+    let _ = fs::remove_dir_all(&dir);
+  }
+
+  fn ignore_aware_names(root: &Path) -> Vec<String> {
+    let key = TreeCacheKey {
+      root: fs::canonicalize(root).expect("canonical root"),
+      all: false,
+      narrow: false,
+      base_excludes: Vec::new(),
+    };
+    let tree = obtain_fresh_tree(key, true).expect("tree");
+    tree.files.iter().map(|f| f.rel_path.clone()).collect()
+  }
+
+  #[test]
+  fn a_new_nested_ignore_file_takes_effect_at_once() {
+    let _cache = exclusive_cache();
+    let dir = temp_dir("new-rules");
+    fs::create_dir_all(dir.join("sub")).expect("create sub");
+    fs::write(dir.join(".gitignore"), "*.log\n").expect("write");
+    for name in ["x.log", "sub/b.log", "sub/secret.txt"] {
+      fs::write(dir.join(name), "NEEDLE\n").expect("write");
+    }
+    for _ in 0..3 {
+      assert_eq!(ignore_aware_names(&dir), ["sub/secret.txt"]);
+    }
+    fs::write(dir.join("sub/.gitignore"), "!*.log\nsecret.txt\n").expect("write");
+    assert_eq!(ignore_aware_names(&dir), ["sub/b.log"]);
+    let _ = fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn an_edit_to_a_git_exclude_file_takes_effect_at_once() {
+    let _cache = exclusive_cache();
+    let dir = temp_dir("exclude");
+    // "nested" is a normal repo. "linked" is a worktree whose rules live in a common directory.
+    let nested_rules = dir.join("root/nested/.git/info/exclude");
+    let common_rules = dir.join("main/.git/info/exclude");
+    let link = dir.join("main/.git/worktrees/linked");
+    for path in [&nested_rules, &common_rules] {
+      fs::create_dir_all(path.parent().expect("parent")).expect("create info");
+      fs::write(path, "*.log\n").expect("write rules");
+    }
+    fs::create_dir_all(&link).expect("create link");
+    fs::write(link.join("commondir"), "../..\n").expect("write commondir");
+    fs::create_dir_all(dir.join("root/linked")).expect("create linked");
+    fs::write(dir.join("root/linked/.git"), format!("gitdir: {}\n", link.display())).expect("write");
+    for name in ["nested/a.log", "linked/b.log"] {
+      fs::write(dir.join("root").join(name), "NEEDLE\n").expect("write");
+    }
+    let root = dir.join("root");
+    for _ in 0..3 {
+      assert!(ignore_aware_names(&root).is_empty());
+    }
+    fs::write(&nested_rules, "\n").expect("edit");
+    assert_eq!(ignore_aware_names(&root), ["nested/a.log"]);
+    fs::write(&common_rules, "\n").expect("edit");
+    assert_eq!(ignore_aware_names(&root), ["linked/b.log", "nested/a.log"]);
+    let _ = fs::remove_dir_all(&dir);
+  }
+
+  #[test]
   fn find_files_populates_metadata_without_loading_contents_and_grep_hydrates_lazily() {
-    clear_session_search_cache();
+    let _cache = exclusive_cache();
     let dir = temp_dir("lazy");
     let file = dir.join("alpha.rs");
     fs::write(&file, "before\n").expect("write");
@@ -1109,6 +1528,7 @@ mod tests {
       perf: false,
       root_is_file: false,
       root_name: None,
+      narrow: None,
     };
 
     let found = search_files_cached(&files_req, &[]).expect("find files");
@@ -1119,6 +1539,7 @@ mod tests {
     let key = TreeCacheKey {
       root: canonical_root.clone(),
       all: true,
+      narrow: false,
       base_excludes: Vec::new(),
     };
     let cached = global_search_cache()
@@ -1159,6 +1580,7 @@ mod tests {
       root_is_file: false,
       root_name: None,
       priority_lanes: true,
+      narrow: None,
     };
 
     let searched = search_content_cached(&content_req, &[]).expect("grep after hydration");

@@ -3,6 +3,8 @@ pub mod common;
 pub mod content;
 pub mod files;
 pub mod lanes;
+pub mod narrow;
+pub mod rules;
 
 pub use cache::{clear_session_search_cache, search_content_cached, search_files_cached};
 pub use content::{
@@ -10,6 +12,7 @@ pub use content::{
 };
 pub use files::{search_files, FilesSearchOptions, FilesSearchOutcome};
 pub use lanes::{classify_lane, lane_for_extension_like_query, SmartLane};
+pub use narrow::{glob_is_code_only, Narrower};
 
 pub const DEFAULT_REPOSITORY_SEARCH_EXCLUDES: &[&str] = &["!**/.git/**", "!**/.sd/**"];
 
@@ -18,6 +21,7 @@ pub const DEFAULT_GENERATED_SEARCH_EXCLUDES: &[&str] = &[
   "!**/.copilot/**",
   "!**/dist/**",
   "!**/build/**",
+  "!**/target/**",
   "!**/.next/**",
   "!**/coverage/**",
   "!**/.cache/**",

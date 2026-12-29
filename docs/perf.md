@@ -31,25 +31,44 @@ Treat this output as the detailed investigation report for one CLI rerun. It is 
 
 ## Benchmark usage
 
-The benchmark harness owns the aggregate report used for benchmark suites. That report is the benchmark artifact for multi-verb or multi-operation comparisons and uses aggregate terminology such as `suite`, `cases`, `totals`, and `perOperation`.
-
-Use the benchmark entrypoint when you want a suite-level comparison:
+`crates/atrium-cli/tests/bench/verbs.rs` measures the MCP round trip of all eight verbs. It starts `atrium mcp-server`, sends JSON-RPC over stdio, and prints the median for each case.
 
 ```bash
-bun run benchmark -- --command node-version --iterations 15 --warmup 3
+cargo bench -p atrium-cli --bench verbs
 ```
 
-Interpret the benchmark output as a benchmark-owned aggregate report. Interpret the CLI `--perf` output as a CLI-owned per-operation report.
+The first run creates its fixtures in `target/tmp`. Later runs reuse them. A full run takes about 30 seconds.
 
-## All-verb evals
+### Compare two builds
 
-Use this exact command for the aggregate eval suite:
+Build the old version, copy its binary, and pass the copy as the baseline:
 
 ```bash
-bun run benchmark -- --suite all-verbs
+cargo bench -p atrium-cli --bench verbs -- --baseline path/to/old/atrium.exe
 ```
 
-It runs serially against realistic temporary fixtures for all seven MCP verbs (`schema`, `run`, `operation-wait`, `read`, `find-files`, `grep`, and `grep-code`). The search cases exercise Atrium's in-process native search engine for `find-files`, `grep`, and `grep-code`, which embeds ripgrep's crates and avoids a per-call child-process spawn. Use `atrium doctor` to confirm the in-process addon is present; search fails hard when the addon is missing. Treat the resulting aggregate report as the measurement baseline for comparable before/after Speedify runs. Keep CLI `--perf` as the single-operation diagnostic path when you need a trace for one verb instead of the suite-level eval report.
+The benchmark alternates the two builds in each round, so a change in machine load affects both. It also compares the results of the two builds and exits with an error if they differ.
+
+| Option | Effect |
+| --- | --- |
+| `--baseline <exe>` | Also measure this binary and print the ratio. |
+| `--only <text,text>` | Run only the cases whose name contains one of the texts. |
+| `--rounds <n>` | Server restarts for each build. Default 6. Cold cases take one sample in each round. |
+| `--iterations <n>` | Samples for each warm case in each round. Default 10. |
+| `--root <dir>` | Measure only the search verbs, on this directory. Use it to test a large repository. |
+| `--query <text>` | The literal text to search for with `--root`. The default has no match, so every file is scanned. |
+| `--json <path>` | Write the medians to a file. |
+
+### Read the numbers
+
+- Compare only numbers from the same run. Absolute values change with the machine and its load.
+- Two copies of the same binary differed by up to 7% on cases above 1 ms, and by more on cases below 0.5 ms. Treat smaller differences as noise, or raise `--rounds`.
+- The `-cold` cases start a new server for each sample. The operating system file cache is still warm.
+- The operation cases need the fixed 10-second handoff. Exclude them with `--only` when you work on another verb.
+
+### Cost in the test suite
+
+`cargo test --workspace --all-targets` also runs this binary, without the `--bench` flag. That run uses a small fixture, takes one sample for each case, and skips the operation cases. It checks that every case still works and takes less than one second. It does not check any time, so it cannot fail because a machine is slow.
 
 ## Examples
 
@@ -85,6 +104,6 @@ atrium mcp-operation-wait <operationId> --perf
 
 - If the normal MCP response is enough for routing, keep using it.
 - If you need latency details, queue behavior, and a trace for one operation, rerun that operation through the Atrium CLI with `--perf`.
-- If you need a shared benchmark view across verbs, read the benchmark-owned aggregate report and compare the per-operation cases inside it.
+- If you need a shared benchmark view across verbs, run the `verbs` benchmark.
 
 This workflow is the one future Copilot CLI sessions should follow when they need to investigate Atrium MCP verb performance without reading source.

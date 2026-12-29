@@ -15,6 +15,11 @@ struct McpClient {
 
 impl McpClient {
   fn spawn(extra_args: &[&str]) -> Self {
+    Self::spawn_with_home(extra_args, None)
+  }
+
+  /// `home` replaces the user's home folder, so that a test can own the global Git config.
+  fn spawn_with_home(extra_args: &[&str], home: Option<&Path>) -> Self {
     let bin = env!("CARGO_BIN_EXE_atrium");
     let mut cmd = Command::new(bin);
     cmd
@@ -23,6 +28,10 @@ impl McpClient {
       .stdin(Stdio::piped())
       .stdout(Stdio::piped())
       .stderr(Stdio::piped());
+    if let Some(home) = home {
+      cmd.env("HOME", home).env("USERPROFILE", home);
+      cmd.env_remove("XDG_CONFIG_HOME").env_remove("GIT_CONFIG_GLOBAL");
+    }
     let mut child = cmd.spawn().expect("spawn atrium mcp-server");
     let stdin = child.stdin.take().expect("stdin");
     let stdout = BufReader::new(child.stdout.take().expect("stdout"));
@@ -364,6 +373,169 @@ fn mcp_search_freshness_detects_create_edit_and_delete() {
     assert_eq!(ff2["matches"].as_array().unwrap().len(), 1);
   }
 
+  let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn grep_code_skips_build_and_vendor_dirs_that_grep_still_searches() {
+  let dir = make_temp_dir("generated-dirs");
+  for name in ["src", "node_modules", "dist", "target"] {
+    fs::create_dir_all(dir.join(name)).unwrap();
+    fs::write(dir.join(name).join("a.rs"), "generated_dir_needle\n").unwrap();
+  }
+  let mut client = shared_client().lock().unwrap_or_else(|e| e.into_inner());
+  let mut paths = |verb: &str| {
+    let args = json!({ "root": dir, "query": "generated_dir_needle" });
+    let (result, _) = client.0.call_tool(verb, args);
+    let matches = result["matches"].as_array().expect("matches");
+    let mut found: Vec<String> = matches
+      .iter()
+      .map(|m| m["path"].as_str().expect("path").to_string())
+      .collect();
+    found.sort();
+    found
+  };
+  // There is no .gitignore here, so only the default excludes can hide a directory.
+  assert_eq!(paths("grep-code"), ["src/a.rs"]);
+  assert_eq!(
+    paths("grep"),
+    ["dist/a.rs", "node_modules/a.rs", "src/a.rs", "target/a.rs"]
+  );
+  let _ = fs::remove_dir_all(&dir);
+}
+
+fn write_needle(path: PathBuf) {
+  fs::create_dir_all(path.parent().unwrap()).unwrap();
+  fs::write(path, "narrow_needle\n").unwrap();
+}
+
+/// Calls a search verb and returns its sorted, unique paths and its warnings as one string.
+fn search_paths(verb: &str, args: Value) -> (Vec<String>, String) {
+  let mut client = shared_client().lock().unwrap_or_else(|e| e.into_inner());
+  let (result, _) = client.0.call_tool(verb, args);
+  let matches = result["matches"].as_array().unwrap_or_else(|| panic!("matches: {result}"));
+  let mut found: Vec<String> =
+    matches.iter().map(|m| m["path"].as_str().expect("path").to_string()).collect();
+  found.sort();
+  found.dedup();
+  (found, result["warnings"].to_string())
+}
+
+#[test]
+fn broad_searches_skip_only_proven_generated_dirs_and_say_so() {
+  let dir = make_temp_dir("narrow");
+  fs::create_dir_all(dir.join(".git/info")).unwrap();
+  fs::write(dir.join(".gitignore"), "target/\n/local.rs\n").unwrap();
+  // Git ignores local.rs, and .github is hidden, but neither is a generated folder.
+  let kept = [".github/a.rs", "local.rs", "src/build/a.rs"];
+  let skipped = ["node_modules/p/a.rs", "target/a.rs"];
+  for path in kept.iter().chain(&skipped) {
+    write_needle(dir.join(path));
+  }
+  write_needle(dir.join("target/only.rs"));
+  let everything = [
+    ".github/a.rs", "local.rs", "node_modules/p/a.rs", "src/build/a.rs", "target/a.rs",
+  ];
+  let find = |extra: Value| {
+    let mut args = json!({ "root": dir, "glob": "**/a.rs" });
+    args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    search_paths("find-files", args)
+  };
+  let grep = |extra: Value| {
+    let mut args = json!({ "root": dir, "query": "narrow_needle", "exclude": "only.rs" });
+    args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    search_paths("grep", args)
+  };
+
+  for _ in 0..2 {
+    for (paths, warnings) in [find(json!({ "glob": "**/{a,local}.rs" })), grep(json!({ "glob": "**/*.rs" }))] {
+      assert_eq!(paths, kept);
+      assert!(warnings.contains("target, node_modules"), "{warnings}");
+      assert!(warnings.contains("all true"), "{warnings}");
+    }
+  }
+
+  // The caller asked for everything, or did not ask for code.
+  let all = find(json!({ "glob": "**/{a,local}.rs", "all": true }));
+  assert_eq!(all, (everything.map(String::from).to_vec(), "[]".to_string()));
+  assert_eq!(grep(json!({ "glob": "**/*.rs", "all": "true" })).0, everything);
+  assert_eq!(grep(json!({})).0, everything);
+  assert_eq!(grep(json!({ "glob": "**/*.{rs,md}" })).0, everything);
+
+  // The caller names a skipped folder in the glob or in the root.
+  assert_eq!(find(json!({ "glob": "target/**" })).0, ["target/a.rs", "target/only.rs"]);
+  assert_eq!(find(json!({ "root": dir.join("target") })).0, ["a.rs"]);
+  assert_eq!(find(json!({ "root": dir.join("node_modules/p") })).0, ["a.rs"]);
+
+  // An empty result must be true for the whole root.
+  let (paths, warnings) = find(json!({ "glob": "**/only.rs" }));
+  assert_eq!(paths, ["target/only.rs"]);
+  assert!(warnings.contains("searched them too"), "{warnings}");
+  assert_eq!(find(json!({ "glob": "**/absent.rs" })), (vec![], "[]".to_string()));
+
+  // A caller that excludes the folder already knows about it.
+  let (_, warnings) = find(json!({ "exclude": ["**/node_modules/**", "**/target/**"] }));
+  assert_eq!(warnings, "[]");
+
+  // A rule change takes effect at once, although the tree is cached.
+  fs::write(dir.join(".gitignore"), "\n").unwrap();
+  assert!(find(json!({})).0.contains(&"target/a.rs".to_string()));
+  fs::write(dir.join(".git/info/exclude"), "target\n").unwrap();
+  assert!(!find(json!({})).0.contains(&"target/a.rs".to_string()));
+  fs::remove_dir_all(dir.join("target")).unwrap();
+  assert!(!find(json!({})).1.contains("target"));
+  let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_change_of_the_global_excludes_file_takes_effect_at_once() {
+  let dir = make_temp_dir("global-excludes");
+  let (home, repo) = (dir.join("home"), dir.join("repo"));
+  fs::create_dir_all(repo.join(".git")).unwrap();
+  fs::create_dir_all(&home).unwrap();
+  write_needle(repo.join("src/a.rs"));
+  write_needle(repo.join("build/a.rs"));
+  let rules = home.join("rules");
+  fs::write(&rules, "build/\n").unwrap();
+  let config = format!("[core]\nexcludesFile = {}\n", rules.display()).replace('\\', "/");
+  let mut client = McpClient::spawn_with_home(&[], Some(&home));
+  client.initialize();
+  let mut count = |verb: &str| {
+    let args = json!({ "root": repo, "query": "narrow_needle", "glob": "**/a.rs" });
+    client.call_tool(verb, args).0["matches"].as_array().expect("matches").len()
+  };
+  for (text, find_files) in [("", 2), (config.as_str(), 1), ("", 2)] {
+    fs::write(home.join(".gitconfig"), text).unwrap();
+    assert_eq!(count("find-files"), find_files, "find-files with config {text:?}");
+  }
+  let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_notice_names_build_folders_before_vendor_folders() {
+  let dir = make_temp_dir("notice-order");
+  fs::create_dir_all(dir.join(".git")).unwrap();
+  fs::write(dir.join(".gitignore"), "build\n").unwrap();
+  for package in ["a", "b", "c", "d", "e"] {
+    write_needle(dir.join(package).join("node_modules/x.rs"));
+  }
+  write_needle(dir.join("src/build/x.rs"));
+  write_needle(dir.join("src/x.rs"));
+  let (paths, warnings) = search_paths("find-files", json!({ "root": dir, "glob": "**/x.rs" }));
+  assert_eq!(paths, ["src/x.rs"]);
+  assert!(warnings.contains("folders: src/build, a/node_modules"), "{warnings}");
+  assert!(warnings.contains("and 1 more"), "{warnings}");
+  let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_root_without_git_hides_only_node_modules() {
+  let dir = make_temp_dir("narrow-no-git");
+  for path in ["dist/a.rs", "node_modules/a.rs", ".sd/sidequests/x/a.rs"] {
+    write_needle(dir.join(path));
+  }
+  let args = json!({ "root": dir, "glob": "**/a.rs" });
+  assert_eq!(search_paths("find-files", args).0, [".sd/sidequests/x/a.rs", "dist/a.rs"]);
   let _ = fs::remove_dir_all(&dir);
 }
 

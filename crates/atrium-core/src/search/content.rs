@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use grep_regex::RegexMatcherBuilder;
@@ -15,6 +15,7 @@ use crate::search::common::{
   relative_display, safe_walk_root, SharedControl, DEADLINE_CHECK_STRIDE,
 };
 use crate::search::lanes::classify_lane;
+use crate::search::narrow::Narrower;
 use crate::search::SearchMetrics;
 
 const MAX_FILESIZE: u64 = 2 * 1024 * 1024;
@@ -44,6 +45,8 @@ pub struct ContentSearchOptions {
   /// When true, perform one parallel walk and order matches by lane priority:
   /// markdown (0) -> code (1) -> everything else (2).
   pub priority_lanes: bool,
+  /// Skips generated folders. `None` searches every folder that the other options allow.
+  pub narrow: Option<Arc<Narrower>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +108,9 @@ pub fn search_content(options: &ContentSearchOptions) -> Result<ContentSearchOut
   builder.overrides(overrides);
   builder.max_filesize(Some(MAX_FILESIZE));
   configure_ignore(&mut builder, options.all);
+  if let Some(narrow) = &options.narrow {
+    narrow.attach(&mut builder);
+  }
   configure_types(&mut builder, options)?;
 
   let searches_counter = AtomicU32::new(0);
@@ -479,6 +485,7 @@ mod tests {
       root_is_file: false,
       root_name: None,
       priority_lanes: true,
+      narrow: None,
     })
     .unwrap();
 
@@ -511,6 +518,7 @@ mod tests {
       root_is_file: false,
       root_name: None,
       priority_lanes: false,
+      narrow: None,
     })
     .unwrap();
     assert!(outcome.timed_out);

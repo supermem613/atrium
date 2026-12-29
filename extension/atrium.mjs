@@ -3,12 +3,12 @@ import os from "node:os";
 import path from "node:path";
 import { joinSession } from "@github/copilot-sdk/extension";
 
-// Self-contained Atrium v3.0.1 Copilot CLI extension shim.
+// Self-contained Atrium v3.1.0 Copilot CLI extension shim.
 // Zero imports from dist/ or src/: the native Rust `atrium` binary serves all
 // MCP tools and CLI commands, while this thin ESM shim delivers surface-tailored
 // additionalContext guardrails and search-policy hooks to Copilot CLI.
 
-const VERSION = "3.0.1";
+const VERSION = "3.1.0";
 const FULL_REINJECTION_INTERVAL = 20;
 
 const SURFACE_ORDER = ["core", "read", "search"];
@@ -84,13 +84,14 @@ Read safety:
 
 const SEARCH_INSTRUCTION_FRAGMENT = `Search primitives:
 - Content search verbs grep and grep-code use Atrium's in-process native search engine. find-files lists paths with Atrium's native file engine and never reads contents.
-- grep and grep-code take query as one pattern or an array of patterns to match any of. Set regex true to treat patterns as regular expressions. grep and find-files are unrestricted and include hidden, gitignored, and vendor files. grep-code is ignore-aware and skips hidden, gitignored, and vendor files.
+- grep and grep-code take query as one pattern or an array of patterns to match any of. Set regex true to treat patterns as regular expressions. grep and find-files include hidden and gitignored files. grep-code is ignore-aware and skips hidden, gitignored, and vendor files.
+- find-files, and grep with a glob that matches only code extensions, skip generated folders: node_modules, repository metadata, and build output that Git ignores (dist, build, target, coverage, .next, .cache). Warnings name the skipped build and vendor folders, so do not treat such a result as complete for them. Atrium searches them when root or glob names one, or when nothing else matches. Set all true to always include them.
 - Patterns match literally by default. Narrow with glob and exclude, and cap results with max. max is the native produced-result cap: the native search stops after producing max matches or paths, truncation is surfaced in warnings, and max does not bound files visited or work for sparse or zero-match searches. Results are structured JSON: file matches carry matches[].path, and content matches also carry matches[].line and matches[].text. Surface any normalization warnings.
 - When the search surface is enabled and callable, prefer Atrium search primitives for repository path and content discovery. If one is deferred, use the host tool-search mechanism to surface the exact primitive before choosing a host search tool.
 - These are first-class Atrium MCP tools. Use them for search instead of shelling out.
 
 Search safety:
-- Always pass a root. Use find-files for path or name discovery, grep-code for git-aware code content search, and grep for unrestricted content search.
+- Always pass a root. Use find-files for path or name discovery, grep-code for git-aware code content search, and grep for content outside code, such as docs, config, hidden files, and ignored files.
 - Do not fall back to a separate shell search or a separate glob tool for discovery. These primitives replace shelling out to rg, grep, find, findstr, or Select-String.
 - On a timeout, retry narrower: a tighter glob, a more specific query, or a lower max. Lower max is only useful when enough results are already being produced to reach the cap; otherwise narrow the query, glob, or path instead. Never fall back to a raw shell search.
 

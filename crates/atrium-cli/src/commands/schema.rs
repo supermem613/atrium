@@ -8,6 +8,8 @@ const FILE_MAX_DESC: &str =
   "Native produced-result cap: maximum number of file paths to return. Truncation is reported.";
 const CONTENT_MAX_DESC: &str =
   "Native produced-result cap: maximum number of matches to return. Truncation is reported.";
+const ALL_DESC: &str =
+  "Search every folder, including generated ones such as node_modules and gitignored build output.";
 const PERF_DESC: &str =
   "Emit a CLI-only detailed report for this single CLI rerun. Normal MCP responses stay token-light.";
 
@@ -151,6 +153,7 @@ pub fn command_specs() -> Vec<Value> {
           { "name": "--glob", "type": "string", "summary": "Glob pattern to match files." },
           { "name": "--exclude", "type": "string", "summary": "Glob pattern to exclude." },
           { "name": "--max", "type": "number", "summary": FILE_MAX_DESC },
+          { "name": "--all", "type": "boolean", "summary": ALL_DESC },
           { "name": "--perf", "type": "boolean", "summary": PERF_DESC }
         ]
       },
@@ -169,6 +172,7 @@ pub fn command_specs() -> Vec<Value> {
           { "name": "--glob", "type": "string", "summary": "Glob pattern to constrain searched paths." },
           { "name": "--exclude", "type": "string", "summary": "Glob pattern to exclude." },
           { "name": "--max", "type": "number", "summary": CONTENT_MAX_DESC },
+          { "name": "--all", "type": "boolean", "summary": ALL_DESC },
           { "name": "--perf", "type": "boolean", "summary": PERF_DESC }
         ]
       },
