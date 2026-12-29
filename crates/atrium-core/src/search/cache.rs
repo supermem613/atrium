@@ -28,7 +28,11 @@ use crate::search::SearchMetrics;
 const MAX_CACHED_ROOTS: usize = 8;
 const MAX_CACHED_FILES_PER_ROOT: usize = 25_000;
 const MAX_CACHED_FILE_BYTES: u64 = 2 * 1024 * 1024;
+#[cfg(not(test))]
 const MAX_TOTAL_CACHE_BYTES: usize = 128 * 1024 * 1024;
+/// Small in tests, so that the test of the limit does not write 128 MB.
+#[cfg(test)]
+const MAX_TOTAL_CACHE_BYTES: usize = 4 * 1024 * 1024;
 /// Files up to this size, which includes most source files, are still read in one call.
 const BINARY_PROBE_BYTES: u64 = 64 * 1024;
 /// How long a root that cannot be cached goes straight to the uncached search. A failed build
@@ -52,7 +56,12 @@ enum KnownChild {
   File(usize),
   IgnoredDir,
   IgnoredFile,
+  /// An entry from `RULE_NAMES` that was there when the tree was built.
+  Rules,
 }
+
+/// Entries that can carry ignore rules. A new one in a known directory changes what is ignored.
+const RULE_NAMES: [&str; 3] = [".gitignore", ".ignore", ".git"];
 
 /// The known children of each entry in `CachedTree::dirs`, by name and in the same order.
 type ChildIndex = Vec<HashMap<OsString, KnownChild>>;
@@ -73,6 +82,7 @@ struct CachedTree {
   /// Entries on disk that the ignore rules keep out of the tree. Without them, each revalidation
   /// would take an ignored file for a new one and rebuild the tree.
   ignored: Vec<IgnoredEntry>,
+  rule_entries: Vec<PathBuf>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -105,7 +115,8 @@ impl CachedTree {
         };
         (&entry.path, child)
       });
-      for (path, child) in dirs.chain(files).chain(ignored) {
+      let rules = self.rule_entries.iter().map(|path| (path, KnownChild::Rules));
+      for (path, child) in dirs.chain(files).chain(ignored).chain(rules) {
         let parent = path.parent().and_then(|parent| positions.get(parent));
         if let (Some(&parent), Some(name)) = (parent, path.file_name()) {
           index[parent].insert(name.to_os_string(), child);
@@ -312,8 +323,15 @@ fn refresh_or_build_tree(
       RevalidateOutcome::Updated(updated) => (updated, true),
       RevalidateOutcome::NeedsRebuild { maybe_ignored } => {
         let mut rebuilt = build()?;
+        let mut ignored = confirm_ignored(&rebuilt, maybe_ignored);
+        // One walk can miss a file that an editor replaces at that moment. A second walk must also
+        // leave out each new entry before the tree remembers it as ignored.
+        if ignored.iter().any(|entry| !cached.ignored.contains(entry)) {
+          rebuilt = build()?;
+          ignored = confirm_ignored(&rebuilt, ignored);
+        }
         if let Some(tree) = Arc::get_mut(&mut rebuilt) {
-          tree.ignored = confirm_ignored(tree, maybe_ignored);
+          tree.ignored = ignored;
         }
         (rebuilt, true)
       }
@@ -398,6 +416,7 @@ fn build_cached_tree_parallel(
   let shared_files = Arc::new(Mutex::new(Vec::<CachedFileEntry>::new()));
   let shared_dirs = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
   let shared_ignores = Arc::new(Mutex::new(Vec::<(PathBuf, u64, u128)>::new()));
+  let shared_rules = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
   let shared_bytes = Arc::new(AtomicUsize::new(0));
   let shared_count = Arc::new(AtomicUsize::new(0));
   let overflowed = Arc::new(AtomicBool::new(false));
@@ -406,6 +425,7 @@ fn build_cached_tree_parallel(
     let shared_files = Arc::clone(&shared_files);
     let shared_dirs = Arc::clone(&shared_dirs);
     let shared_ignores = Arc::clone(&shared_ignores);
+    let shared_rules = Arc::clone(&shared_rules);
     let shared_bytes = Arc::clone(&shared_bytes);
     let shared_count = Arc::clone(&shared_count);
     let overflowed = Arc::clone(&overflowed);
@@ -462,10 +482,19 @@ fn build_cached_tree_parallel(
       let path = entry.path().to_path_buf();
       if ft.is_dir() {
         if !all {
-          for name in [".gitignore", ".ignore"] {
-            let ign = path.join(name);
-            if let Ok(m) = fs::metadata(&ign) {
-              flusher.ignores.push((ign, m.len(), mtime_nanos(&m)));
+          for name in RULE_NAMES {
+            let entry = path.join(name);
+            if fs::symlink_metadata(&entry).is_err() {
+              continue;
+            }
+            let rules = if name == ".git" {
+              git_exclude_file(&path)
+            } else {
+              entry.clone()
+            };
+            flusher.ignores.push(ignore_file_state(rules));
+            if let Ok(mut guard) = shared_rules.lock() {
+              guard.push(entry);
             }
           }
         }
@@ -530,6 +559,7 @@ fn build_cached_tree_parallel(
   if !all {
     ignore_files.extend(outer_ignore_files(canonical_root));
   }
+  let rule_entries = Arc::try_unwrap(shared_rules).ok()?.into_inner().ok()?;
   let total_bytes = shared_bytes.load(Ordering::Acquire);
 
   Some(Arc::new(CachedTree {
@@ -543,6 +573,7 @@ fn build_cached_tree_parallel(
     contents_loaded: load_content,
     children: Arc::new(OnceLock::new()),
     ignored: Vec::new(),
+    rule_entries,
   }))
 }
 
@@ -550,18 +581,35 @@ fn build_cached_tree_parallel(
 /// bring back an entry that the tree remembers as ignored.
 fn outer_ignore_files(root: &Path) -> Vec<(PathBuf, u64, u128)> {
   let parents = root.ancestors().skip(1);
-  let mut paths: Vec<PathBuf> = parents
-    .flat_map(|dir| [dir.join(".gitignore"), dir.join(".ignore")])
-    .collect();
-  paths.extend(root.ancestors().map(|dir| dir.join(".git/info/exclude")));
-  paths.extend(ignore::gitignore::gitconfig_excludes_path());
-  paths
-    .into_iter()
-    .filter_map(|path| {
-      let meta = fs::metadata(&path).ok()?;
-      Some((path, meta.len(), mtime_nanos(&meta)))
-    })
+  parents
+    .flat_map(|dir| [dir.join(".gitignore"), dir.join(".ignore"), git_exclude_file(dir)])
+    .chain(ignore::gitignore::gitconfig_excludes_path())
+    .map(ignore_file_state)
     .collect()
+}
+
+/// The size and modification time of an ignore file. A missing file has its own state, so that
+/// creating it later counts as a change.
+fn ignore_file_state(path: PathBuf) -> (PathBuf, u64, u128) {
+  match fs::metadata(&path) {
+    Ok(meta) => (path, meta.len(), mtime_nanos(&meta)),
+    Err(_) => (path, u64::MAX, 0),
+  }
+}
+
+/// Finds `info/exclude` for a directory. In a linked worktree, `.git` is a file that names the
+/// worktree's git directory, and `commondir` in there names the directory that holds the rules.
+fn git_exclude_file(dir: &Path) -> PathBuf {
+  let dot_git = dir.join(".git");
+  let linked = fs::read_to_string(&dot_git).ok().and_then(|text| {
+    let git_dir = dir.join(text.strip_prefix("gitdir:")?.trim());
+    let common = fs::read_to_string(git_dir.join("commondir")).ok();
+    Some(match common {
+      Some(common) => git_dir.join(common.trim()),
+      None => git_dir,
+    })
+  });
+  linked.unwrap_or(dot_git).join("info").join("exclude")
 }
 
 fn hydrate_tree_contents(tree: &CachedTree) -> Option<Arc<CachedTree>> {
@@ -642,6 +690,7 @@ fn hydrate_tree_contents(tree: &CachedTree) -> Option<Arc<CachedTree>> {
     contents_loaded: true,
     children: Arc::clone(&tree.children),
     ignored: tree.ignored.clone(),
+    rule_entries: tree.rule_entries.clone(),
   }))
 }
 
@@ -656,16 +705,11 @@ type DirRevalidateChunk = Result<DirChanges, ()>;
 
 fn revalidate_cached_tree(tree: &Arc<CachedTree>) -> RevalidateOutcome {
   if !tree.all {
-    for (ign_path, expected_size, expected_mtime) in &tree.ignore_files {
-      match fs::metadata(ign_path) {
-        Ok(m) if m.len() == *expected_size && mtime_nanos(&m) == *expected_mtime => {}
-        // The rules changed, so nothing that is known about ignored entries still holds.
-        _ => {
-          return RevalidateOutcome::NeedsRebuild {
-            maybe_ignored: Vec::new(),
-          }
-        }
-      }
+    // If the rules changed, nothing that is known about ignored entries still holds.
+    if tree.ignore_files.iter().any(|known| ignore_file_state(known.0.clone()) != *known) {
+      return RevalidateOutcome::NeedsRebuild {
+        maybe_ignored: Vec::new(),
+      };
     }
   }
 
@@ -701,6 +745,12 @@ fn revalidate_cached_tree(tree: &Arc<CachedTree>) -> RevalidateOutcome {
           for entry_res in read_dir {
             let entry = entry_res.map_err(|_| ())?;
             let name = entry.file_name();
+            if !all
+              && RULE_NAMES.iter().any(|rule| name == *rule)
+              && !matches!(known.get(&name), Some(KnownChild::Rules))
+            {
+              return Err(());
+            }
             let ft = entry.file_type().map_err(|_| ())?;
 
             if ft.is_dir() {
@@ -833,6 +883,7 @@ fn revalidate_cached_tree(tree: &Arc<CachedTree>) -> RevalidateOutcome {
     contents_loaded: tree.contents_loaded,
     children: Arc::clone(&tree.children),
     ignored: tree.ignored.clone(),
+    rule_entries: tree.rule_entries.clone(),
   }))
 }
 
@@ -1388,6 +1439,63 @@ mod tests {
     assert_eq!([count(), count(), count()], [1, 1, 1]);
     fs::write(dir.join(".gitignore"), "\n").expect("edit");
     assert_eq!(count(), 2);
+    let _ = fs::remove_dir_all(&dir);
+  }
+
+  fn ignore_aware_names(root: &Path) -> Vec<String> {
+    let key = TreeCacheKey {
+      root: fs::canonicalize(root).expect("canonical root"),
+      all: false,
+      base_excludes: Vec::new(),
+    };
+    let tree = obtain_fresh_tree(key, true).expect("tree");
+    tree.files.iter().map(|f| f.rel_path.clone()).collect()
+  }
+
+  #[test]
+  fn a_new_nested_ignore_file_takes_effect_at_once() {
+    let _cache = exclusive_cache();
+    let dir = temp_dir("new-rules");
+    fs::create_dir_all(dir.join("sub")).expect("create sub");
+    fs::write(dir.join(".gitignore"), "*.log\n").expect("write");
+    for name in ["x.log", "sub/b.log", "sub/secret.txt"] {
+      fs::write(dir.join(name), "NEEDLE\n").expect("write");
+    }
+    for _ in 0..3 {
+      assert_eq!(ignore_aware_names(&dir), ["sub/secret.txt"]);
+    }
+    fs::write(dir.join("sub/.gitignore"), "!*.log\nsecret.txt\n").expect("write");
+    assert_eq!(ignore_aware_names(&dir), ["sub/b.log"]);
+    let _ = fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn an_edit_to_a_git_exclude_file_takes_effect_at_once() {
+    let _cache = exclusive_cache();
+    let dir = temp_dir("exclude");
+    // "nested" is a normal repo. "linked" is a worktree whose rules live in a common directory.
+    let nested_rules = dir.join("root/nested/.git/info/exclude");
+    let common_rules = dir.join("main/.git/info/exclude");
+    let link = dir.join("main/.git/worktrees/linked");
+    for path in [&nested_rules, &common_rules] {
+      fs::create_dir_all(path.parent().expect("parent")).expect("create info");
+      fs::write(path, "*.log\n").expect("write rules");
+    }
+    fs::create_dir_all(&link).expect("create link");
+    fs::write(link.join("commondir"), "../..\n").expect("write commondir");
+    fs::create_dir_all(dir.join("root/linked")).expect("create linked");
+    fs::write(dir.join("root/linked/.git"), format!("gitdir: {}\n", link.display())).expect("write");
+    for name in ["nested/a.log", "linked/b.log"] {
+      fs::write(dir.join("root").join(name), "NEEDLE\n").expect("write");
+    }
+    let root = dir.join("root");
+    for _ in 0..3 {
+      assert!(ignore_aware_names(&root).is_empty());
+    }
+    fs::write(&nested_rules, "\n").expect("edit");
+    assert_eq!(ignore_aware_names(&root), ["nested/a.log"]);
+    fs::write(&common_rules, "\n").expect("edit");
+    assert_eq!(ignore_aware_names(&root), ["linked/b.log", "nested/a.log"]);
     let _ = fs::remove_dir_all(&dir);
   }
 
