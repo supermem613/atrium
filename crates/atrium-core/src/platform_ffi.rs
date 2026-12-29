@@ -135,6 +135,7 @@ pub fn terminate_windows_process_tree(root_pid: u32) {
       kernel: *mut u64,
       user: *mut u64,
     ) -> i32;
+    fn GetSystemTimePreciseAsFileTime(time: *mut u64);
     fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> RawHandle;
     fn Process32FirstW(snapshot: RawHandle, entry: *mut ProcessEntry32W) -> i32;
     fn Process32NextW(snapshot: RawHandle, entry: *mut ProcessEntry32W) -> i32;
@@ -179,6 +180,8 @@ pub fn terminate_windows_process_tree(root_pid: u32) {
     unsafe {
       let raw = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
       if raw as isize == INVALID_HANDLE {
+        let err = std::io::Error::last_os_error();
+        eprintln!("atrium: cannot list processes, so child processes may still run: {err}");
         return out;
       }
       let snapshot = OwnedHandle::from_raw_handle(raw);
@@ -200,7 +203,11 @@ pub fn terminate_windows_process_tree(root_pid: u32) {
   end_and_wait(&ended);
   loop {
     let mut found: Vec<Target> = Vec::new();
-    for (pid, parent_pid) in list_processes() {
+    let processes = list_processes();
+    // A process that is newer than the snapshot has a reused id and is not the listed process.
+    let mut listed_at = 0u64;
+    unsafe { GetSystemTimePreciseAsFileTime(&mut listed_at) };
+    for (pid, parent_pid) in processes {
       let Some(parent) = ended.iter().find(|t| t.pid == parent_pid) else {
         continue;
       };
@@ -208,7 +215,7 @@ pub fn terminate_windows_process_tree(root_pid: u32) {
         continue;
       }
       if let Some(target) = open_target(pid) {
-        if target.created >= parent.created {
+        if (parent.created..=listed_at).contains(&target.created) {
           found.push(target);
         }
       }
