@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -42,6 +43,15 @@ struct CachedFileEntry {
   content: Option<Arc<Vec<u8>>>,
 }
 
+#[derive(Clone, Copy)]
+enum KnownChild {
+  Dir,
+  File(usize),
+}
+
+/// The known children of each entry in `CachedTree::dirs`, by name and in the same order.
+type ChildIndex = Vec<HashMap<OsString, KnownChild>>;
+
 #[derive(Clone)]
 struct CachedTree {
   root: PathBuf,
@@ -52,6 +62,36 @@ struct CachedTree {
   ignore_files: Vec<(PathBuf, u64, u128)>,
   total_bytes: usize,
   contents_loaded: bool,
+  /// Built on the first revalidation and shared by later copies of the tree. The set of paths and
+  /// their positions only change in a rebuild, which starts with an empty cell.
+  children: Arc<OnceLock<ChildIndex>>,
+}
+
+impl CachedTree {
+  fn children(&self) -> &ChildIndex {
+    self.children.get_or_init(|| {
+      let positions: HashMap<&Path, usize> = self
+        .dirs
+        .iter()
+        .enumerate()
+        .map(|(i, dir)| (dir.as_path(), i))
+        .collect();
+      let mut index: ChildIndex = self.dirs.iter().map(|_| HashMap::new()).collect();
+      let dirs = self.dirs.iter().map(|dir| (dir, KnownChild::Dir));
+      let files = self
+        .files
+        .iter()
+        .enumerate()
+        .map(|(i, file)| (&file.abs_path, KnownChild::File(i)));
+      for (path, child) in dirs.chain(files) {
+        let parent = path.parent().and_then(|parent| positions.get(parent));
+        if let (Some(&parent), Some(name)) = (parent, path.file_name()) {
+          index[parent].insert(name.to_os_string(), child);
+        }
+      }
+      index
+    })
+  }
 }
 
 #[derive(Hash, PartialEq, Eq, Clone)]
@@ -452,6 +492,7 @@ fn build_cached_tree_parallel(
     ignore_files,
     total_bytes,
     contents_loaded: load_content,
+    children: Arc::new(OnceLock::new()),
   }))
 }
 
@@ -531,6 +572,7 @@ fn hydrate_tree_contents(tree: &CachedTree) -> Option<Arc<CachedTree>> {
     ignore_files: tree.ignore_files.clone(),
     total_bytes,
     contents_loaded: true,
+    children: Arc::clone(&tree.children),
   }))
 }
 
@@ -546,14 +588,7 @@ fn revalidate_cached_tree(tree: &Arc<CachedTree>) -> RevalidateOutcome {
     }
   }
 
-  let known_dirs: HashSet<&PathBuf> = tree.dirs.iter().collect();
-  let known_files: HashMap<&PathBuf, usize> = tree
-    .files
-    .iter()
-    .enumerate()
-    .map(|(i, f)| (&f.abs_path, i))
-    .collect();
-
+  let children = tree.children();
   let num_dirs = tree.dirs.len();
   let worker_count = thread::available_parallelism()
     .map(|n| n.get())
@@ -568,9 +603,11 @@ fn revalidate_cached_tree(tree: &Arc<CachedTree>) -> RevalidateOutcome {
 
   let results: Vec<DirRevalidateChunk> = thread::scope(|scope| {
     let mut handles = Vec::with_capacity(worker_count);
-    for dir_chunk in tree.dirs.chunks(chunk_size.max(1)) {
-      let known_dirs = &known_dirs;
-      let known_files = &known_files;
+    let chunks = tree
+      .dirs
+      .chunks(chunk_size.max(1))
+      .zip(children.chunks(chunk_size.max(1)));
+    for (dir_chunk, child_chunk) in chunks {
       let all = tree.all;
       let files_ref = &tree.files;
 
@@ -578,19 +615,18 @@ fn revalidate_cached_tree(tree: &Arc<CachedTree>) -> RevalidateOutcome {
         let mut local_seen = 0usize;
         let mut local_modified = Vec::new();
 
-        for dir in dir_chunk {
+        for (dir, known) in dir_chunk.iter().zip(child_chunk) {
           let read_dir = fs::read_dir(dir).map_err(|_| ())?;
           for entry_res in read_dir {
             let entry = entry_res.map_err(|_| ())?;
-            let path = entry.path();
+            let name = entry.file_name();
             let ft = entry.file_type().map_err(|_| ())?;
 
             if ft.is_dir() {
-              if !known_dirs.contains(&path) {
+              if !matches!(known.get(&name), Some(KnownChild::Dir)) {
                 if all {
                   return Err(());
                 }
-                let name = entry.file_name();
                 let name_str = name.to_string_lossy();
                 if !matches!(
                   name_str.as_ref(),
@@ -616,7 +652,7 @@ fn revalidate_cached_tree(tree: &Arc<CachedTree>) -> RevalidateOutcome {
               continue;
             }
 
-            if let Some(&idx) = known_files.get(&path) {
+            if let Some(&KnownChild::File(idx)) = known.get(&name) {
               local_seen += 1;
               let meta = entry.metadata().map_err(|_| ())?;
               let sz = meta.len();
@@ -626,7 +662,6 @@ fn revalidate_cached_tree(tree: &Arc<CachedTree>) -> RevalidateOutcome {
                 local_modified.push((idx, sz, mt));
               }
             } else {
-              let name = entry.file_name();
               let name_str = name.to_string_lossy();
               if all || !name_str.starts_with('.') {
                 return Err(());
@@ -702,6 +737,7 @@ fn revalidate_cached_tree(tree: &Arc<CachedTree>) -> RevalidateOutcome {
     ignore_files: tree.ignore_files.clone(),
     total_bytes,
     contents_loaded: tree.contents_loaded,
+    children: Arc::clone(&tree.children),
   }))
 }
 
