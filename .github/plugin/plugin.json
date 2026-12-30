@@ -1,7 +1,7 @@
 {
   "name": "atrium",
   "description": "Atrium native Rust MCP tools and session-only long-running waiter",
-  "version": "3.1.1",
+  "version": "3.2.0",
   "agents": "com.github.copilot/agents/",
   "skills": ["skills/"],
   "mcpServers": "mcp.json"

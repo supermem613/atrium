@@ -2,7 +2,7 @@
 
 > Copilot CLI extension that supersedes built-in tool primitives with faster, more powerful versions out of the box.
 
-Atrium v3.1.1 is a native Rust MCP server and CLI binary (`atrium`) with an in-process parallel search engine, SIMD file reader, cached schema introspector, and zero Node.js server dependency. Its MCP server exposes eight tools:
+Atrium v3.2.0 is a native Rust MCP server and CLI binary (`atrium`) with an in-process parallel search engine, SIMD file reader, cached schema introspector, and zero Node.js server dependency. Its MCP server exposes eight tools:
 
 - `atrium.schema`: discover a tool's invocation shape by asking the tool itself.
 - `atrium.run`: run a named CLI or executable with structured args and JSON results.
