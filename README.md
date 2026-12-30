@@ -22,14 +22,14 @@ Copilot CLI on Windows often wraps simple CLI calls in PowerShell. That adds pro
 - runs the executable directly from structured args
 - resolves Windows npm shims to their underlying Node entrypoint where possible
 - supports `{ "file": "..." }` input values for UTF-8 file content in `args[]` and `stdin`
-- accepts `args` as a single value or an array of values; a lone value becomes exactly one argument and is never shell-split, so the `{file}` variant and the no-shell rule still hold
+- accepts one `args` value or an array of values and never splits a single value into multiple arguments
 - returns stdout/stderr and read content with a fixed heuristic: empty omitted when applicable, 1-8192 bytes inline, larger output as `{ "file": "...", "bytes": n }`
 - returns routing fields plus the original invocation in MCP run results: `ok`, `tool`, `timingMs`, `invocation`, stdout/stderr, and errors
 - limits one MCP server process to 4 concurrent child executions and reports queue metrics in run results
 - discovers tool schemas by trying `<tool> schema`, then falls back to `<tool> --help`
 - reports structured JSON error envelopes for search runtime failures (`InvalidRoot`/`SearchError`) and pre-spawn run file failures (`InputFileError`)
 - recovers dead-owner operation waits with terminal `OwnerProcessExited` status while preserving `ownerPid` and `childPid`
-- follows MCP client roots for `atrium.run`'s default working directory, via `roots/list` and `notifications/roots/list_changed`, with `process.cwd()` fallback
+- uses MCP client roots for `atrium.run`'s default working directory and falls back to the server's working directory
 - keeps PowerShell available only for real scripting, control flow, pipelines, and interactive commands
 
 Current benchmark signal on Marcus's Windows machine:
@@ -45,7 +45,7 @@ Interpretation: persistent Atrium MCP calls are effectively direct-spawn speed a
 ```bash
 git clone https://github.com/supermem613/atrium.git ~/repos/atrium
 cd ~/repos/atrium
-cargo install --path crates/atrium-cli --force
+cargo install --path crates/atrium-cli --locked --force
 atrium --version
 atrium doctor --json
 ```
@@ -82,12 +82,14 @@ atrium install-plugin   # install the Atrium agent, skill, and native MCP config
 atrium update          # pull with sd or git and rebuild via cargo install
 ```
 
+In `mcp-run`, use `--` after the tool name to pass all following arguments to the child unchanged. Put Atrium options before the separator. To pass a literal `--` to the child, use `-- --`.
+
 ## Connect to Copilot CLI
 
 Install the native binary first:
 
 ```bash
-cargo install --path crates/atrium-cli --force
+cargo install --path crates/atrium-cli --locked --force
 ```
 
 Register globally:
@@ -126,15 +128,13 @@ Enable a subset with `atrium mcp-server --surface <names>`, a comma-separated
 and repeatable list. `core` is always required. The instructions Atrium
 advertises are composed from only the enabled surfaces and are sent once at the
 MCP `initialize` handshake, so changing the enabled surfaces takes effect on the
-next server start. The `atrium-mcp` entrypoint honors `--surface` identically.
+next server start.
 
 Each surface also advertises its own behavioral guardrails, not just its tool contract. The `read` surface carries read-safety guidance and the `search` surface carries search-safety guidance, so disabling a surface removes both its tools and its guardrails from the advertised instructions. This keeps the advertised guidance fine-tuned to exactly the functionality Atrium exposes.
 
-`atrium mcp-config --surface <names>` derives its output from the same
-selection: with no `--surface` it emits today's `tools: ["*"]`; for a restricted
-selection it emits the `--surface` launch argument and a `tools` allowlist
-limited to the enabled surfaces' tools, so the client-side allowlist is always a
-subset of what the server registers.
+`atrium mcp-config` emits `tools: ["*"]` by default. With `--surface <names>`,
+it emits the `--surface` launch argument and lists only the tools in the
+selected surfaces.
 
 Ignore-aware searches exclude `.git` and `.sd` by default. Replace those
 repository metadata exclusions with repeated
@@ -200,7 +200,11 @@ atrium mcp-operation-cancel <operationId>
 
 ## Search MCP tools
 
-Atrium's MCP server exposes `find-files`, `grep`, and `grep-code` as first-class MCP tools backed by Atrium's in-process native search engine, which embeds ripgrep's crates. The addon is the only search engine, and search fails hard when no prebuilt addon is available for the platform. `grep` and `grep-code` take a `root` plus a `query` that is one pattern or an array of patterns to match any of; set `regex` true to treat the patterns as regular expressions instead of literal text, and pass an optional `path` to restrict a content search to a single file. `find-files` accepts `root` plus `glob`, `exclude`, `max`, and `all`, exposes `glob` for path discovery, and does not expose a `type` option. For positive globs, native search starts at their shared complete literal directory prefix when that prefix is safe beneath `root`; basename-only, absolute, parent-traversal, unsafe, or non-common patterns fall back to `root`. Filtering remains relative to the requested root, returned paths remain root-relative, and `all: true` includes generated folders. The native `max` option is the produced-result cap: the search stops after producing `max` matches or paths, truncation is surfaced in warnings, and `max` does not bound files visited or work for sparse or zero-match searches. Lower `max` is only useful when enough results are already being produced to reach the cap; otherwise narrow the query, glob, or path. There is no `find-code` tool; use `find-files` for path discovery.
+The Rust binary runs all three search tools in process. Use `grep` or `grep-code` with a `root` and a `query` to match any of one or more patterns. Patterns are literal unless `regex` is true. Set `path` to search one file.
+
+Use `find-files` to list paths under `root`. It accepts `glob`, `exclude`, `max`, and `all`, but not `type`. If positive globs share a safe directory prefix under `root`, the search starts there. Filters and results stay relative to `root`.
+
+`max` limits matches or paths returned, not files visited. Check `warnings` for truncation. To speed up a search with few or no matches, narrow the query, glob, or path.
 
 `grep` and `find-files` include hidden and gitignored files. To keep generated files out of the results, two broad searches skip generated folders: every `find-files` call, and a `grep` call whose `glob` matches only code extensions, such as `**/*.rs` or `*.{ts,tsx}`. Skipped are `node_modules`, repository metadata, and build output such as `target/` when Git ignores it. `warnings` names the skipped build and vendor folders. Atrium searches them when `root` or `glob` names one, when nothing else matches, or when `all` is `true`. See [Generated folders](docs/search-primitives.md#generated-folders). `grep-code` is ignore-aware and skips hidden, gitignored, and vendor files. Prefer `grep-code` for symbols, APIs, tests, command handlers, error strings, and docs related to code. Use `grep` for broad filesystem content or generated and dependency artifacts.
 
@@ -271,18 +275,20 @@ MCP run results disclose the original executable and argument vector in `invocat
 }
 ```
 
-`invocation` also includes `cwd` when supplied. A single argument becomes a one-item array; omitted arguments become `[]`. Direct arguments are not redacted, including credentials supplied as arguments. File references remain references: resolved file contents and stdin are not echoed. Treat returned results and persisted operation artifacts accordingly. This is the caller's invocation, not the resolved executable path or any arguments Atrium injects internally.
+`invocation` includes `cwd` when supplied. A single argument becomes a one-item array. Omitted arguments become `[]`. Direct arguments are not redacted, including credentials supplied as arguments. File references remain references. Atrium does not echo resolved file contents or stdin in `invocation`. The field records the caller's command, not the resolved executable path or arguments Atrium injects internally.
 
-Inline results and returned execution failures include `invocation`. An initial running handle includes it too, and the final `operation-wait` response preserves it inside `result.invocation`. Continue responses retain their existing compact shape. MCP input-validation and file-input errors retain the SDK error format. Search results and schema-discovery subprocess results do not gain this field.
+Inline results, execution failures, file-input errors, and the initial running handle include `invocation`. Save the initial handle if you need the invocation later. Search results and schema discovery do not include this field.
 
-`atrium.run` and the search MCP tools have one execution behavior. They return the normal result when the work completes inside the fixed 10-second request-safe response budget. If the work is still running when that budget expires, Atrium returns a durable `operationId`, a `resultPath`, and a prescriptive `nextCheck` object. `nextCheck` names exactly what to call next: the `atrium.operation-wait` tool with that `operationId`. Call `atrium.operation-wait`, then repeat while it returns `status: "continue"`. Each `operation-wait` call uses the same fixed 10-second response budget. Running and continue payloads may include bounded cumulative stdout, stderr, and a progress snapshot, and run handoffs plus continue responses expose `childPid` when an owned subprocess exists. The terminal completed response still preserves the final complete result. Each progress update uses a monotonic revision, so a later `operation-wait` waits for completion, a newer progress revision, or the fixed request-safe window rather than spinning on the same snapshot. Terminal waits return `status: "completed"`, `"failed"`, or `"cancelled"` with the final `result` or `error`. `atrium.operation-cancel` (CLI: `atrium mcp-operation-cancel <operationId>`) terminates only Atrium-owned process trees and returns `alreadyTerminal` or an error instead of killing unverified PIDs. Agents do not control operation or wait timeouts: executable runs retain their fixed 24-hour timeout, while native searches retain their fixed 59-second timeout.
+`atrium.run` and the search tools return the result if the work finishes within 10 seconds. Otherwise, Atrium returns a durable `operationId`, a `resultPath`, and a `nextCheck` object. Call `atrium.operation-wait` with that `operationId` and repeat while the status is `continue`. Each wait lasts up to 10 seconds.
+
+Running and continue responses can include `childPid` and cumulative byte counts, not partial output. Terminal waits return `completed`, `failed`, or `cancelled` with the final `result` or `error`. `atrium.operation-cancel` (CLI: `atrium mcp-operation-cancel <operationId>`) terminates only Atrium-owned process trees. Executable runs have a 24-hour timeout and native searches have a 59-second timeout.
 
 Do not use fixed waits in the parent to poll Atrium. After the first
 `operationId` handoff, if the `atrium-waiter` plugin agent is available,
 start exactly one background waiter and give it `operationId`, `resultPath`,
 the objective, the expected result shape, and an observation budget. The waiter
-reissues `operation-wait` until it reaches terminal, failed, or its own budget;
-it never reruns the original command. The parent consumes the result once and
+reissues `operation-wait` until the operation ends or the budget expires.
+It never reruns the original command. The parent consumes the result once and
 continues independent work.
 
 There is no caller-configurable polling interval. The initial run and each
@@ -290,7 +296,7 @@ There is no caller-configurable polling interval. The initial run and each
 `nextWaitAfterMs` is 0. Direct `operation-wait` calls remain the fallback when
 the waiter agent is unavailable or lost.
 
-All target executable calls share one in-memory execution queue per Atrium MCP server process, including `atrium.run` and `atrium.schema` discovery probes. The default queue allows multiple concurrent child executions. Additional calls wait for a slot before spawning the child process. Background runs count against the queue until their child process completes, so background work cannot accumulate unbounded child processes. The queue is intentionally per-process, not machine-wide; separate Copilot tabs can still have separate Atrium server processes.
+Each Atrium MCP server process has its own queue for `atrium.run` and `atrium.schema` probes. The queue allows four concurrent child processes by default. Background runs keep their slots until the child exits. Separate Copilot tabs can have separate server processes.
 
 Run metrics include queue fields for dogfooding and tuning:
 
@@ -306,9 +312,7 @@ Run metrics include queue fields for dogfooding and tuning:
 }
 ```
 
-The server and runner accept an `executionQueue` option for tests and local rollback. Passing `executionQueue: false` disables the limiter for that server instance.
-
-The local `atrium mcp-run` debug command reissues `operation-wait` within the same debug MCP server process until the operation reaches a terminal state or its `--request-timeout-ms` budget expires. Use `atrium mcp-operation-wait` for handles created by a long-lived MCP server such as Copilot CLI.
+The local `atrium mcp-run` command dispatches once in process. Use a long-lived MCP server for work that can outlast the initial response. Use `atrium mcp-operation-wait` to inspect handles from that server.
 
 For performance checks:
 
@@ -325,106 +329,38 @@ For the CLI-driven workflow for investigating a single MCP verb's performance, s
 - "Show me the exact schema or help text before I automate against this CLI."
 - "Which commands are read-only and which ones mutate state?"
 
-## Conventions
-
-- **Lean deps.** Runtime deps stay small. Atrium adds `@modelcontextprotocol/sdk`
-  because MCP hosting is the product surface.
-- **Registry first.** `src/registry.ts` is the command source of truth for
-  `schema`, docs, help examples, and generated skills.
-- **`doctor` first.** Every CLI ships a `doctor` command that returns
-  `CheckResult[]` (name, ok, detail, hint). Hints carry remediation text.
-- **`schema` first.** Atrium asks target tools for a `schema` command first and
-  falls back to `--help` only when the tool has no machine-readable schema.
-- **`--json` everywhere.** Any command that produces output supports
-  `--json` for machine-readable mode.
-- **Semantic verbs.** Product/API CLIs expose stable intent-level commands
-  instead of raw HTTP, raw exec, or request-template passthrough.
-- **Shell denylist.** Atrium is default-open for executables, but denies shell
-  binaries (`pwsh`, `powershell`, `bash`, `cmd`, `sh`, `zsh`) because shell-as-tool
-  defeats the structured-args premise.
-- **Plan → preview → confirm → apply** for any command that mutates state on
-  disk or remote. Silent auto-apply is an anti-pattern.
-
 ## Development
 
+Run these checks from the workspace root. Rust builds the server and CLI.
+The extension syntax check and CLI integration tests also require Node.js.
+
 ```bash
-bun run build               # build the project and compile the native addon if it is missing, then emit dist/
-bun run build:native        # force-rebuild the native search addon (cargo)
-bun run lint                # run the ESLint, src type-check, and test type-check suites
-bun run lint:eslint         # lint src/ and test/
-bun run lint:src            # type-check src/
-bun run lint:test           # type-check test/
-bun test                    # full suite (bunfig harness → node test/run.mjs)
-bun run test                # full suite via node test/run.mjs
-bun run test:unit           # unit tests only
-bun run test:integration    # integration tests only
-# Filtered paths: bun run test -- "test/unit/foo.test.ts"
-# Do not pass suite paths to bare `bun test`; Bun treats them as its own filters.
-cargo bench -p atrium-cli --bench verbs   # measure every MCP verb, see docs/perf.md
-bun run clean               # remove dist/
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --all-targets --locked
+node --check extension/atrium.mjs
+lawgiver test .lawgiver/laws
+lawgiver enforce
 ```
 
-CI runs on Ubuntu + Windows via GitHub Actions (`.github/workflows/ci.yml`),
-with an addon cache for the native addon. The cache key covers the platform,
-the Rust toolchain version, and the native addon crate inputs; only an exact
-key match restores it, and on a hit `bun run build` can skip the native
-compile.
-
-The test runner (`test/run.mjs`) still runs each test file in its own child
-process, one file at a time on purpose. Serial execution keeps the
-timing-sensitive perf and background-run tests stable on the 4-core Windows CI
-runners, where running files in parallel oversubscribed the CPU and made them
-flake. Each child gets a sandboxed `HOME` so tests cannot read your real
-`~/.atrium/` state; set `ATRIUM_TEST_REAL_HOME=1` to opt out. The
-machine-readable report written to `test-results/atrium-tests.json` includes
-`wallClockMs`, `durationMs`, `concurrency`, `slowestFiles`, and
-`slowestTests`. On the console a passing run prints one summary line,
-`# PASS tests=<n> files=<n> pass=<n> fail=<n> durationMs=<ms>`, followed by the
-slowest files and slowest tests; pass `--slowest-count <n>` to change how many
-of each are listed. Per-file TAP is captured for every file but replayed only
-for files that fail, so a failure stays fully diagnosable without making a green
-run scroll. Pass `--verbose` to replay the TAP for passing files too. Failed
-files, budget violations, and the GitHub `::error` annotations always print.
-The mcpDebugAllVerbsPerf contract now covers the in-process
-payload-shape assertions for every verb plus two serialized `dist/cli.js`
-smoke tests, and it is gated by the launch-count test backed by
-`test/helpers/cliLaunchBudget.ts`. Suite wall-clock on a shared machine is
-highly variable, with identical code measuring anywhere from roughly 50s to
-roughly 100s, so that gate counts process launches instead of wall-clock time. Per-test time budgets still live in
-[`test/perf-budgets.json`](test/perf-budgets.json): the mcpDebugAllVerbsPerf
-suite no longer carries a bespoke entry there and now falls under
-`defaultTestMs`, the branch that was taken. The runner also enforces
-`slowThresholdMs` and per-test `maxMs` overrides matched by `file` and
-`nameIncludes`; a test that exceeds its budget fails the run. Every run writes a
-machine-readable report to `test-results/atrium-tests.json`; CI uploads
-`test-results/` on failure and emits inline `::error` annotations for failing
-tests.
+[CI](.github/workflows/ci.yml) runs the locked workspace tests with Clippy on
+Ubuntu and Windows. To run just the CLI and MCP integration tests, use
+`cargo test --locked -p atrium-cli --test mcp_parity`.
 
 Architecture details: [docs/architecture.md](docs/architecture.md).
 
 ## Project structure
 
 ```
-src/
-  cli.ts              # Entry point — Commander.js program
-  server.ts           # stdio MCP server entry point
-  registry.ts         # Command catalog for schema/docs/skill parity
-  core/               # executable runner, queue, artifacts, denylist, in-process search
-  mcp/                # MCP result formatting
-  commands/           # One file per CLI command
 crates/
-  atrium-search/      # Rust napi-rs native search addon (embeds ripgrep crates)
-docs/
-  architecture.md # Internal execution, schema discovery, and artifact flow
-  read-primitive.md # MCP read contract and range behavior
-  search-primitives.md # MCP search contract and result shapes
-scripts/
-test/
-  run.mjs             # Cross-platform parallel test runner (HOME-sandboxed)
-  perf-budgets.json   # Per-test time budgets enforced by the runner
-  tsconfig.json       # Test type-check config
-  unit/               # Unit tests (*.test.ts)
-  integration/        # Integration tests (*.test.ts)
+  atrium-cli/
+    src/commands/     # CLI commands and schema
+    src/mcp/          # Stdio server, tool definitions, and dispatch
+    tests/            # Integration tests and paired benchmark
+  atrium-core/src/    # Runner, queue, operations, file reads, and search
+docs/                 # Architecture, tool contracts, and performance
+extension/            # Copilot CLI extension
+scripts/              # Extension installer
 ```
 
 ## License

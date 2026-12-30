@@ -1,6 +1,6 @@
 # Search primitives
 
-Atrium exposes `find-files`, `grep`, and `grep-code` as first-class MCP tools for local search. These are the public search surface. Atrium runs them in-process through a native search engine, a napi-rs Rust addon that embeds ripgrep's crates. The addon is the only search engine. When a prebuilt addon is not available for the current platform, search fails hard. `atrium doctor` reports whether the in-process addon is active and fails when it is absent.
+Atrium exposes `find-files`, `grep`, and `grep-code` as MCP tools for local search. The Rust binary includes the search engine and uses ripgrep's crates in process. No separate addon is required.
 
 These are MCP tools, not standalone CLI subcommands and not entries in `atrium schema`. The `schema` command documents Atrium's CLI commands. MCP clients discover these tools from the MCP tool list.
 
@@ -52,7 +52,7 @@ To restrict a content search to a single file, pass `path`:
 
 `path` may be absolute or relative. A relative `path` is resolved under `root`, so `path: "src\\server.ts"` with `root: "C:\\repo"` searches `C:\repo\src\server.ts`. An absolute `path` is used as-is.
 
-`find-files` is path discovery only and takes the same shape **without** `query`. It never reads file contents; it exposes `glob` for path discovery and does not expose a `type` option. Narrow the listing by `glob` and `exclude` instead:
+`find-files` lists paths without reading file contents. It has no `query` or `type` option. Use `glob` and `exclude` to narrow the listing:
 
 ```json
 {
@@ -77,7 +77,7 @@ Optional:
 - `exclude`: skip matching paths, applied as a negated glob.
 - `all`: for `find-files` and `grep` only. Search [generated folders](#generated-folders) too. Defaults to `false`. Accepts a boolean or the strings `"true"`/`"false"`.
 - Literal content searches with a positive `glob` use one native walk. Positive globs override native file-type filters, so separate type lanes would repeat the same search. Searches with only negated globs keep their existing type lanes.
-- `max`: native produced-result cap. The native search stops after producing `max` matches or paths, and truncation is surfaced in warnings. It does not bound files visited or work for sparse or zero-match searches. Lower `max` is only useful when enough results are already being produced to reach the cap; otherwise narrow the query, glob, or path. Accepts an integer or a numeric string such as `"20"`.
+- `max`: Stop after producing this many matches or paths. Atrium reports truncation in `warnings`. This limit does not bound the number of files visited. If the search returns few or no matches, narrow the query, glob, or path instead. Use an integer or a numeric string such as `"20"`.
 
 ## Choosing a tool
 
@@ -87,7 +87,7 @@ Optional:
 | Broad content search across the filesystem | `grep` | all files. A code-only `glob` skips [generated folders](#generated-folders) |
 | Code-oriented implementation investigation | `grep-code` | ignore-aware content search across nonignored files |
 
-`grep` and `find-files` include hidden and gitignored files. `grep-code` is **ignore-aware** and skips hidden, gitignored, and vendor files. Prefer `grep-code` for symbols, APIs, tests, command handlers, error strings, and docs related to code. Use `grep` for broad filesystem content or generated and dependency artifacts. There is no `find-code` tool; use `find-files` for path discovery.
+`grep-code` is **ignore-aware** and skips hidden, gitignored, and vendor files. Prefer `grep-code` for symbols, APIs, tests, command handlers, error strings, and docs related to code. Use `grep` for broad filesystem content or generated and dependency artifacts. Use `find-files` for path discovery.
 
 ## Generated folders
 

@@ -1,33 +1,23 @@
 # Atrium CLI perf workflow for MCP verbs
 
-Use the Atrium CLI when you need a detailed trace for a single MCP verb. Future Copilot CLI sessions should rerun the target operation through the Atrium CLI with `--perf` instead of expecting a perf signal from normal MCP responses.
+Use the Atrium CLI with `--perf` to time one local call. Use the benchmark to measure MCP round trips over stdio.
 
 ## Rule of thumb
 
 - Normal MCP output stays token-light and returns the usual structured result.
-- Detailed traces are CLI-only. The CLI `--perf` rerun emits the extra report alongside the regular response.
+- The CLI adds a `perf` object to the regular response.
 - Do not treat `--perf` as an MCP input or as a separate report-retrieval verb. It is a CLI-only investigation path that reruns the target operation once and prints a detailed report for that single operation.
 
 ## CLI workflow
 
 1. Identify the exact MCP verb and arguments you want to investigate.
 2. Rerun that operation through the Atrium CLI with `--perf`.
-3. Read the CLI report for the single operation you just executed.
+3. Read `perf.elapsedMs` for the local call.
 4. Use the benchmark harness only when you want an aggregate suite view across multiple verbs or operations.
 
 ### Report fields
 
-The CLI `--perf` report preserves per-operation terminology and includes:
-
-- `operationId`
-- `startedAt` and `endedAt`
-- `durationMs` and `elapsedMs`
-- `concurrency`
-- `cases[]` with `name`, `ok`, `elapsedMs`, and `timings`
-- `totals.pass` and `totals.fail`
-- `perOperation` with one entry for the operation you just reran
-
-Treat this output as the detailed investigation report for one CLI rerun. It is not the benchmark harness's aggregate suite report.
+`perf.tool` names the tool, `perf.mode` is `in-process-native`, and `perf.elapsedMs` measures the time until dispatch returns. If the result is a running handle, this measures time to handoff, not time to completion.
 
 ## Benchmark usage
 
@@ -92,7 +82,7 @@ atrium mcp-grep /tmp --query alpha --max 5 --perf
 
 Search reruns accept the same scope controls as their MCP verbs. Use `--query`, `--regex`, `--glob`, and `--exclude` when those arguments shaped the original request. `mcp-find-files` also accepts `--exclude`.
 
-Search traces separate the in-process native operation into a timed `search` span and a timed `normalize` span. No child process is created, so the search and normalize span timings are the only search clocks. They are enabled only for CLI `--perf` reruns. Normal MCP search and CLI search without `--perf` do not calculate or return them.
+`timingMs` measures the search itself. `perf.elapsedMs` includes dispatch overhead.
 
 ### `mcp-operation-wait`
 

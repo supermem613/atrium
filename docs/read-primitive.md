@@ -18,7 +18,7 @@ Prefer the separate `startLine` and `endLine` fields shown above. MCP `read` als
 
 ### Byte paging inputs
 
-Byte paging uses `startByte` and `countBytes` instead of line inputs. `startByte` and `countBytes` are 0-based half-open byte paging inputs: `startByte` is the first byte to return and `countBytes` is the number of bytes to return in the page, so the page covers bytes `[startByte, startByte + countBytes)`. `startByte`/`countBytes` are mutually exclusive with `startLine`, `endLine`, and `count`. `snapshot` is an optional opaque continuation token from a prior byte read. It protects against stale continuation by rejecting a request if the source has been mutated since the snapshot was created; that mutation rejection returns `ok: false`, `status: "mutation_rejected"`, and no stale content.
+For byte paging, set `startByte` to the zero-based offset and `countBytes` to the requested page size. The range is `[startByte, startByte + countBytes)`. Do not combine these inputs with `startLine`, `endLine`, or `count`. Pass the `snapshot` token from the previous page to detect a change to the source. If the source changed, Atrium returns `ok: false`, `status: "mutation_rejected"`, and no stale content.
 
 ## Success
 
@@ -43,7 +43,7 @@ Successful reads return only the content contract:
 }
 ```
 
-`timingMs` is how long the whole read call took, in milliseconds. It measures Atrium-internal read work and does not include Copilot MCP transport, pre-tool hooks, post-tool hooks, model latency, or agent scheduling; that MCP and hook overhead is excluded. The per-phase breakdown (`statMs`, `readMs`, `sliceMs`, `materializeMs`, `contentBytes`) is not part of the default response. It is calculated and reported only on CLI `--perf` reruns, matching the search perf metadata gating.
+`timingMs` measures the read inside Atrium. It excludes MCP transport, hooks, model latency, and agent scheduling. The CLI option `--perf` also reports the elapsed time for local dispatch in `perf.elapsedMs`.
 
 For repeated unchanged-file reads, `meta.cache.hit` reports whether Atrium served the read from cache and `meta.cache.reason` explains why. On a cache hit for an unchanged file, `meta.cache.hit` is `true` and `meta.cache.reason` is `"same-file"`.
 
@@ -93,7 +93,7 @@ Byte reads return the normal success shape plus `byteRange`, `meta.totalBytes`, 
 }
 ```
 
-The inline guarantee is that byte pages are inline strings rather than file-backed values. `nextRead` is `null` at EOF; otherwise it is the next request to issue. Byte paging is UTF-8 safe: pages do not split codepoints, valid non-EOF pages make non-zero progress, and `startByte` must be on a codepoint boundary. The mutation rejection status is `mutation_rejected` and no stale content is returned.
+Byte pages are always inline strings. Use `nextRead` for the next request. It is `null` at EOF. Pages do not split UTF-8 code points, and valid pages before EOF always advance. `startByte` must be on a code point boundary.
 
 A worked paging example follows `nextRead` until EOF. Start with `startByte: 0, countBytes: 4` and `content: "Hell"`, then continue with `startByte: 4, countBytes: 4` and `content: "o, w"`, then `startByte: 8, countBytes: 4` and `content: "orld"`, and finally `startByte: 12, countBytes: 4` with `content: "!"` and `nextRead: null`.
 
