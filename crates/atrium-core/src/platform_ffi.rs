@@ -159,7 +159,11 @@ pub fn terminate_windows_process_tree(root_pid: u32) {
       if GetProcessTimes(raw, &mut created, &mut exited, &mut kernel, &mut user) == 0 {
         return None;
       }
-      Some(Target { pid, created, handle })
+      Some(Target {
+        pid,
+        created,
+        handle,
+      })
     }
   }
 

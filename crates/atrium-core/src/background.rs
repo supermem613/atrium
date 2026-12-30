@@ -589,7 +589,11 @@ pub fn cancel_background_run(operation_id: &str) -> BackgroundRunCancelResult {
 
   // Cross-process cancel via cancel.json protocol.
   let persisted = read_available_persisted_snapshot(operation_id);
-  if persisted.error.as_ref().is_some_and(|e| e.code == "UnknownRun") {
+  if persisted
+    .error
+    .as_ref()
+    .is_some_and(|e| e.code == "UnknownRun")
+  {
     return BackgroundRunCancelResult {
       ok: false,
       status: "failed".to_string(),

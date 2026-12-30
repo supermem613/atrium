@@ -179,9 +179,9 @@ pub fn parse_run_value(value: &Value, field: &str) -> Result<FileOrTextValue, St
   match value {
     Value::String(s) => Ok(FileOrTextValue::Text(s.clone())),
     Value::Object(map) => match map.get("file") {
-      Some(Value::String(path)) if !path.is_empty() => Ok(FileOrTextValue::File {
-        file: path.clone(),
-      }),
+      Some(Value::String(path)) if !path.is_empty() => {
+        Ok(FileOrTextValue::File { file: path.clone() })
+      }
       _ => Err(format!(
         "{field} object must contain a non-empty 'file' string"
       )),

@@ -30,7 +30,9 @@ impl McpClient {
       .stderr(Stdio::piped());
     if let Some(home) = home {
       cmd.env("HOME", home).env("USERPROFILE", home);
-      cmd.env_remove("XDG_CONFIG_HOME").env_remove("GIT_CONFIG_GLOBAL");
+      cmd
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("GIT_CONFIG_GLOBAL");
     }
     let mut child = cmd.spawn().expect("spawn atrium mcp-server");
     let stdin = child.stdin.take().expect("stdin");
@@ -112,9 +114,7 @@ impl McpClient {
       .get("isError")
       .and_then(|v| v.as_bool())
       .unwrap_or(false);
-    let text = result["content"][0]["text"]
-      .as_str()
-      .expect("text content");
+    let text = result["content"][0]["text"].as_str().expect("text content");
     let parsed: Value = serde_json::from_str(text).expect("tool JSON payload");
     (parsed, is_error)
   }
@@ -151,7 +151,10 @@ fn mcp_initialize_lists_all_eight_tools_and_version_3() {
   let mut guard = shared_client().lock().expect("shared MCP client");
   let (client, init) = &mut *guard;
   assert_eq!(init["result"]["serverInfo"]["name"], "atrium");
-  assert_eq!(init["result"]["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
+  assert_eq!(
+    init["result"]["serverInfo"]["version"],
+    env!("CARGO_PKG_VERSION")
+  );
   let instructions = init["result"]["instructions"].as_str().unwrap_or("");
   assert!(instructions.contains("Atrium runs named CLIs"));
   assert!(instructions.contains("Read contract:"));
@@ -218,7 +221,10 @@ fn mcp_read_line_byte_continuation_and_stale_snapshot_rejection() {
       }),
     );
     assert!(!err2);
-    assert!(r2["content"]["file"].is_string(), "expected spilled file artifact: {r2}");
+    assert!(
+      r2["content"]["file"].is_string(),
+      "expected spilled file artifact: {r2}"
+    );
     let next_read = r2["nextRead"].clone();
     assert!(next_read["snapshot"].is_string());
 
@@ -237,7 +243,10 @@ fn mcp_read_line_byte_continuation_and_stale_snapshot_rejection() {
     let mut guard = shared_client().lock().expect("shared MCP client");
     let (client, _) = &mut *guard;
     let (r4, err4) = client.call_tool("read", next_read.clone());
-    assert!(err4 || r4["ok"] == false, "expected stale snapshot error: {r4}");
+    assert!(
+      err4 || r4["ok"] == false,
+      "expected stale snapshot error: {r4}"
+    );
   }
 
   let _ = fs::remove_dir_all(&dir);
@@ -262,7 +271,10 @@ fn mcp_run_denies_shells_and_handles_file_args_and_background_handoff() {
           "args": ["-c", "echo hi"]
         }),
       );
-      assert!(is_err || res["ok"] == false, "shell {shell} should be denied: {res}");
+      assert!(
+        is_err || res["ok"] == false,
+        "shell {shell} should be denied: {res}"
+      );
     }
 
     // Direct execution with {file} arg value
@@ -276,7 +288,10 @@ fn mcp_run_denies_shells_and_handles_file_args_and_background_handoff() {
     );
     assert!(!is_err, "unexpected error: {res}");
     assert_eq!(res["ok"], true);
-    assert_eq!(res["stdout"].as_str().unwrap().trim(), env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+      res["stdout"].as_str().unwrap().trim(),
+      env!("CARGO_PKG_VERSION")
+    );
 
     // Cached schema introspection
     let t0 = Instant::now();
@@ -413,9 +428,13 @@ fn write_needle(path: PathBuf) {
 fn search_paths(verb: &str, args: Value) -> (Vec<String>, String) {
   let mut client = shared_client().lock().unwrap_or_else(|e| e.into_inner());
   let (result, _) = client.0.call_tool(verb, args);
-  let matches = result["matches"].as_array().unwrap_or_else(|| panic!("matches: {result}"));
-  let mut found: Vec<String> =
-    matches.iter().map(|m| m["path"].as_str().expect("path").to_string()).collect();
+  let matches = result["matches"]
+    .as_array()
+    .unwrap_or_else(|| panic!("matches: {result}"));
+  let mut found: Vec<String> = matches
+    .iter()
+    .map(|m| m["path"].as_str().expect("path").to_string())
+    .collect();
   found.sort();
   found.dedup();
   (found, result["warnings"].to_string())
@@ -434,21 +453,34 @@ fn broad_searches_skip_only_proven_generated_dirs_and_say_so() {
   }
   write_needle(dir.join("target/only.rs"));
   let everything = [
-    ".github/a.rs", "local.rs", "node_modules/p/a.rs", "src/build/a.rs", "target/a.rs",
+    ".github/a.rs",
+    "local.rs",
+    "node_modules/p/a.rs",
+    "src/build/a.rs",
+    "target/a.rs",
   ];
   let find = |extra: Value| {
     let mut args = json!({ "root": dir, "glob": "**/a.rs" });
-    args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    args
+      .as_object_mut()
+      .unwrap()
+      .extend(extra.as_object().unwrap().clone());
     search_paths("find-files", args)
   };
   let grep = |extra: Value| {
     let mut args = json!({ "root": dir, "query": "narrow_needle", "exclude": "only.rs" });
-    args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    args
+      .as_object_mut()
+      .unwrap()
+      .extend(extra.as_object().unwrap().clone());
     search_paths("grep", args)
   };
 
   for _ in 0..2 {
-    for (paths, warnings) in [find(json!({ "glob": "**/{a,local}.rs" })), grep(json!({ "glob": "**/*.rs" }))] {
+    for (paths, warnings) in [
+      find(json!({ "glob": "**/{a,local}.rs" })),
+      grep(json!({ "glob": "**/*.rs" })),
+    ] {
       assert_eq!(paths, kept);
       assert!(warnings.contains("target, node_modules"), "{warnings}");
       assert!(warnings.contains("all true"), "{warnings}");
@@ -457,21 +489,36 @@ fn broad_searches_skip_only_proven_generated_dirs_and_say_so() {
 
   // The caller asked for everything, or did not ask for code.
   let all = find(json!({ "glob": "**/{a,local}.rs", "all": true }));
-  assert_eq!(all, (everything.map(String::from).to_vec(), "[]".to_string()));
-  assert_eq!(grep(json!({ "glob": "**/*.rs", "all": "true" })).0, everything);
+  assert_eq!(
+    all,
+    (everything.map(String::from).to_vec(), "[]".to_string())
+  );
+  assert_eq!(
+    grep(json!({ "glob": "**/*.rs", "all": "true" })).0,
+    everything
+  );
   assert_eq!(grep(json!({})).0, everything);
   assert_eq!(grep(json!({ "glob": "**/*.{rs,md}" })).0, everything);
 
   // The caller names a skipped folder in the glob or in the root.
-  assert_eq!(find(json!({ "glob": "target/**" })).0, ["target/a.rs", "target/only.rs"]);
+  assert_eq!(
+    find(json!({ "glob": "target/**" })).0,
+    ["target/a.rs", "target/only.rs"]
+  );
   assert_eq!(find(json!({ "root": dir.join("target") })).0, ["a.rs"]);
-  assert_eq!(find(json!({ "root": dir.join("node_modules/p") })).0, ["a.rs"]);
+  assert_eq!(
+    find(json!({ "root": dir.join("node_modules/p") })).0,
+    ["a.rs"]
+  );
 
   // An empty result must be true for the whole root.
   let (paths, warnings) = find(json!({ "glob": "**/only.rs" }));
   assert_eq!(paths, ["target/only.rs"]);
   assert!(warnings.contains("searched them too"), "{warnings}");
-  assert_eq!(find(json!({ "glob": "**/absent.rs" })), (vec![], "[]".to_string()));
+  assert_eq!(
+    find(json!({ "glob": "**/absent.rs" })),
+    (vec![], "[]".to_string())
+  );
 
   // A caller that excludes the folder already knows about it.
   let (_, warnings) = find(json!({ "exclude": ["**/node_modules/**", "**/target/**"] }));
@@ -502,11 +549,18 @@ fn a_change_of_the_global_excludes_file_takes_effect_at_once() {
   client.initialize();
   let mut count = |verb: &str| {
     let args = json!({ "root": repo, "query": "narrow_needle", "glob": "**/a.rs" });
-    client.call_tool(verb, args).0["matches"].as_array().expect("matches").len()
+    client.call_tool(verb, args).0["matches"]
+      .as_array()
+      .expect("matches")
+      .len()
   };
   for (text, find_files) in [("", 2), (config.as_str(), 1), ("", 2)] {
     fs::write(home.join(".gitconfig"), text).unwrap();
-    assert_eq!(count("find-files"), find_files, "find-files with config {text:?}");
+    assert_eq!(
+      count("find-files"),
+      find_files,
+      "find-files with config {text:?}"
+    );
   }
   let _ = fs::remove_dir_all(&dir);
 }
@@ -523,7 +577,10 @@ fn the_notice_names_build_folders_before_vendor_folders() {
   write_needle(dir.join("src/x.rs"));
   let (paths, warnings) = search_paths("find-files", json!({ "root": dir, "glob": "**/x.rs" }));
   assert_eq!(paths, ["src/x.rs"]);
-  assert!(warnings.contains("folders: src/build, a/node_modules"), "{warnings}");
+  assert!(
+    warnings.contains("folders: src/build, a/node_modules"),
+    "{warnings}"
+  );
   assert!(warnings.contains("and 1 more"), "{warnings}");
   let _ = fs::remove_dir_all(&dir);
 }
@@ -535,7 +592,10 @@ fn a_root_without_git_hides_only_node_modules() {
     write_needle(dir.join(path));
   }
   let args = json!({ "root": dir, "glob": "**/a.rs" });
-  assert_eq!(search_paths("find-files", args).0, [".sd/sidequests/x/a.rs", "dist/a.rs"]);
+  assert_eq!(
+    search_paths("find-files", args).0,
+    [".sd/sidequests/x/a.rs", "dist/a.rs"]
+  );
   let _ = fs::remove_dir_all(&dir);
 }
 
@@ -564,7 +624,12 @@ fn cli_subcommands_return_v3_contract() {
 
   let (ver, doc, schema, cfg, node_check) = std::thread::scope(|scope| {
     let ver = scope.spawn(|| Command::new(bin).arg("--version").output().unwrap());
-    let doc = scope.spawn(|| Command::new(bin).args(["doctor", "--json"]).output().unwrap());
+    let doc = scope.spawn(|| {
+      Command::new(bin)
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap()
+    });
     let schema = scope.spawn(|| {
       Command::new(bin)
         .args(["schema", "--summary"])
@@ -590,7 +655,10 @@ fn cli_subcommands_return_v3_contract() {
   });
 
   assert!(ver.status.success());
-  assert_eq!(String::from_utf8_lossy(&ver.stdout).trim(), env!("CARGO_PKG_VERSION"));
+  assert_eq!(
+    String::from_utf8_lossy(&ver.stdout).trim(),
+    env!("CARGO_PKG_VERSION")
+  );
 
   assert!(doc.status.success());
   let doc_json: Value = serde_json::from_slice(&doc.stdout).unwrap();
@@ -604,11 +672,17 @@ fn cli_subcommands_return_v3_contract() {
   assert!(cfg.status.success());
   let c_json: Value = serde_json::from_slice(&cfg.stdout).unwrap();
   assert_eq!(c_json["mcpServers"]["atrium"]["command"], "atrium");
-  assert_eq!(c_json["mcpServers"]["atrium"]["args"], json!(["mcp-server"]));
+  assert_eq!(
+    c_json["mcpServers"]["atrium"]["args"],
+    json!(["mcp-server"])
+  );
 
   assert!(node_check.status.success());
 
   // Verify extension shim does not reference dist/
   let ext_src = fs::read_to_string(&ext_path).unwrap();
-  assert!(!ext_src.contains("../dist/"), "extension/atrium.mjs must not import ../dist/");
+  assert!(
+    !ext_src.contains("../dist/"),
+    "extension/atrium.mjs must not import ../dist/"
+  );
 }

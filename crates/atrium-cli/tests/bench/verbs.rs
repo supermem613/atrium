@@ -103,7 +103,10 @@ impl Client {
     self.send_call(verb, args);
     let line = self.receive_line();
     let elapsed = start.elapsed().as_secs_f64() * 1000.0;
-    (elapsed, payload(&serde_json::from_str(&line).expect("JSON frame")))
+    (
+      elapsed,
+      payload(&serde_json::from_str(&line).expect("JSON frame")),
+    )
   }
 
   /// Like `call`, but follows a handoff until the operation ends. Without this, a search that takes
@@ -187,7 +190,11 @@ fn prepare_fixture(root: &Path, smoke: bool) -> Fixture {
     return fixture;
   }
   let _ = fs::remove_dir_all(root);
-  let (packages, dirs, files, lines) = if smoke { (2, 2, 2, 200) } else { (20, 25, 10, 60_000) };
+  let (packages, dirs, files, lines) = if smoke {
+    (2, 2, 2, 200)
+  } else {
+    (20, 25, 10, 60_000)
+  };
 
   for package in 0..packages {
     for dir in 0..dirs {
@@ -204,7 +211,9 @@ fn prepare_fixture(root: &Path, smoke: bool) -> Fixture {
     // Build output: hidden from grep-code by .gitignore, visible to grep and find-files.
     let out = fixture.tree.join(format!("pkg{package}/target"));
     fs::create_dir_all(&out).expect("create target");
-    let blob: Vec<u8> = (0..if smoke { 4_096 } else { 1_000_000 }).map(|i| (i % 251) as u8).collect();
+    let blob: Vec<u8> = (0..if smoke { 4_096 } else { 1_000_000 })
+      .map(|i| (i % 251) as u8)
+      .collect();
     fs::write(out.join("blob.bin"), blob).expect("write blob");
   }
   fs::write(fixture.tree.join(".gitignore"), "target/\n").expect("write .gitignore");
@@ -212,12 +221,15 @@ fn prepare_fixture(root: &Path, smoke: bool) -> Fixture {
   // 80 text files of 1.9 MB pass the 2 MiB per-file limit but exceed the 128 MiB cache budget, so
   // this root forces the uncached fallback without the cost of creating 25,000 files.
   fs::create_dir_all(&fixture.oversize).expect("create oversize");
-  let chunk = "filler text for the oversize corpus\n".repeat(if smoke { 1 } else { 1_900_000 / 36 });
+  let chunk =
+    "filler text for the oversize corpus\n".repeat(if smoke { 1 } else { 1_900_000 / 36 });
   for i in 0..if smoke { 2 } else { 80 } {
     fs::write(fixture.oversize.join(format!("part{i}.txt")), &chunk).expect("write part");
   }
 
-  let big: String = (0..lines).map(|i| format!("line {i} of the large file\n")).collect();
+  let big: String = (0..lines)
+    .map(|i| format!("line {i} of the large file\n"))
+    .collect();
   fs::write(&fixture.big_file, big).expect("write big file");
   fs::write(marker, "").expect("write marker");
   fixture
@@ -227,28 +239,82 @@ fn cases(fixture: &Fixture, smoke: bool) -> Vec<Case> {
   let me = std::env::current_exe().expect("current exe");
   let tree = &fixture.tree;
   let line = if smoke { 100 } else { 40_000 };
-  let warm = |name, verb, args| Case { name, verb, args, cold: false, matches: None };
-  let cold = |name, verb, args| Case { name, verb, args, cold: true, matches: None };
-  let found = |count, case: Case| Case { matches: Some(count), ..case };
+  let warm = |name, verb, args| Case {
+    name,
+    verb,
+    args,
+    cold: false,
+    matches: None,
+  };
+  let cold = |name, verb, args| Case {
+    name,
+    verb,
+    args,
+    cold: true,
+    matches: None,
+  };
+  let found = |count, case: Case| Case {
+    matches: Some(count),
+    ..case
+  };
   let (packages, dirs) = if smoke { (2, 2) } else { (20, 25) };
   let rare = json!({ "root": tree, "query": "RARE_NEEDLE" });
   let find = json!({ "root": tree, "glob": "**/file0.rs" });
   let slice = json!({ "path": fixture.big_file, "startLine": line, "count": 50 });
   vec![
-    warm("schema/atrium-verb", "schema", json!({ "tool": "atrium-grep" })),
-    warm("schema/executable", "schema", json!({ "tool": env!("CARGO_BIN_EXE_atrium") })),
+    warm(
+      "schema/atrium-verb",
+      "schema",
+      json!({ "tool": "atrium-grep" }),
+    ),
+    warm(
+      "schema/executable",
+      "schema",
+      json!({ "tool": env!("CARGO_BIN_EXE_atrium") }),
+    ),
     warm("schema/large", "schema", json!({ "tool": me })),
-    warm("run/noop", "run", json!({ "tool": me, "args": ["--child-noop"] })),
+    warm(
+      "run/noop",
+      "run",
+      json!({ "tool": me, "args": ["--child-noop"] }),
+    ),
     warm("read/slice", "read", slice.clone()),
     cold("read/slice-cold", "read", slice),
-    found(packages * dirs, warm("find-files/tree", "find-files", find.clone())),
-    found(packages * dirs, cold("find-files/tree-cold", "find-files", find)),
+    found(
+      packages * dirs,
+      warm("find-files/tree", "find-files", find.clone()),
+    ),
+    found(
+      packages * dirs,
+      cold("find-files/tree-cold", "find-files", find),
+    ),
     found(packages, warm("grep/tree", "grep", rare.clone())),
     found(packages, cold("grep/tree-cold", "grep", rare.clone())),
-    found(packages, warm("grep/tree-code-glob", "grep", json!({ "root": tree, "query": "RARE_NEEDLE", "glob": "**/*.rs" }))),
-    found(0, warm("grep/oversize", "grep", json!({ "root": fixture.oversize, "query": "RARE_NEEDLE" }))),
+    found(
+      packages,
+      warm(
+        "grep/tree-code-glob",
+        "grep",
+        json!({ "root": tree, "query": "RARE_NEEDLE", "glob": "**/*.rs" }),
+      ),
+    ),
+    found(
+      0,
+      warm(
+        "grep/oversize",
+        "grep",
+        json!({ "root": fixture.oversize, "query": "RARE_NEEDLE" }),
+      ),
+    ),
     found(packages, warm("grep-code/tree", "grep-code", rare.clone())),
-    found(packages, warm("grep-code/regex", "grep-code", json!({ "root": tree, "query": "RARE_\\w+", "regex": true }))),
+    found(
+      packages,
+      warm(
+        "grep-code/regex",
+        "grep-code",
+        json!({ "root": tree, "query": "RARE_\\w+", "regex": true }),
+      ),
+    ),
     found(packages, cold("grep-code/tree-cold", "grep-code", rare)),
   ]
 }
@@ -260,12 +326,29 @@ fn root_cases(root: &str, query: &str) -> Vec<Case> {
   let find = json!({ "root": root, "glob": "**/package.json", "all": true });
   let mut cases = Vec::new();
   for (cold, names) in [
-    (true, ["find-files/root-cold", "grep/root-cold", "grep-code/root-cold"]),
+    (
+      true,
+      [
+        "find-files/root-cold",
+        "grep/root-cold",
+        "grep-code/root-cold",
+      ],
+    ),
     (false, ["find-files/root", "grep/root", "grep-code/root"]),
   ] {
-    let calls = [("find-files", &find), ("grep", &content), ("grep-code", &content)];
+    let calls = [
+      ("find-files", &find),
+      ("grep", &content),
+      ("grep-code", &content),
+    ];
     for (name, (verb, args)) in names.into_iter().zip(calls) {
-      cases.push(Case { name, verb, args: args.clone(), cold, matches: None });
+      cases.push(Case {
+        name,
+        verb,
+        args: args.clone(),
+        cold,
+        matches: None,
+      });
     }
   }
   cases
@@ -298,7 +381,12 @@ fn measure_operations(builds: &[Build], samples: &mut Samples) {
     for _ in 0..OPERATIONS_PER_SERVER {
       let message = serde_json::from_str(&client.receive_line()).expect("JSON frame");
       let handle = payload(&message);
-      ids.push(handle["operationId"].as_str().expect("operationId").to_string());
+      ids.push(
+        handle["operationId"]
+          .as_str()
+          .expect("operationId")
+          .to_string(),
+      );
     }
     for id in ids {
       let args = json!({ "operationId": id });
@@ -306,14 +394,23 @@ fn measure_operations(builds: &[Build], samples: &mut Samples) {
       assert_eq!(result["cancelled"], json!(true), "cancel failed: {result}");
       record(samples, "operation-cancel/running", label, ms);
       let (ms, result) = client.call("operation-wait", &args);
-      assert_eq!(result["status"], json!("cancelled"), "wait failed: {result}");
+      assert_eq!(
+        result["status"],
+        json!("cancelled"),
+        "wait failed: {result}"
+      );
       record(samples, "operation-wait/terminal", label, ms);
     }
   }
 }
 
 fn record(samples: &mut Samples, case: &str, label: &'static str, ms: f64) {
-  samples.entry(case.to_string()).or_default().entry(label).or_default().push(ms);
+  samples
+    .entry(case.to_string())
+    .or_default()
+    .entry(label)
+    .or_default()
+    .push(ms);
 }
 
 fn median(values: &[f64]) -> f64 {
@@ -354,7 +451,12 @@ fn main() -> ExitCode {
   }
   let option = |name: &str| {
     let at = args.iter().position(|a| a == name)?;
-    Some(args.get(at + 1).unwrap_or_else(|| panic!("{name} needs a value")).clone())
+    Some(
+      args
+        .get(at + 1)
+        .unwrap_or_else(|| panic!("{name} needs a value"))
+        .clone(),
+    )
   };
   let smoke = !args.iter().any(|a| a == "--bench");
   if smoke {
@@ -366,18 +468,31 @@ fn main() -> ExitCode {
     });
   }
   let only = option("--only");
-  let selected = |name: &str| only.as_deref().is_none_or(|o| o.split(',').any(|part| name.contains(part)));
+  let selected = |name: &str| {
+    only
+      .as_deref()
+      .is_none_or(|o| o.split(',').any(|part| name.contains(part)))
+  };
   let number = |name: &str, default: usize| {
-    option(name).map_or(default, |v| v.parse().unwrap_or_else(|_| panic!("{name} needs a number")))
+    option(name).map_or(default, |v| {
+      v.parse()
+        .unwrap_or_else(|_| panic!("{name} needs a number"))
+    })
   };
   let rounds = if smoke { 1 } else { number("--rounds", 6) };
   let iterations = if smoke { 1 } else { number("--iterations", 10) };
 
   let mut builds = Vec::new();
   if let Some(exe) = option("--baseline") {
-    builds.push(Build { label: "baseline", exe: PathBuf::from(exe) });
+    builds.push(Build {
+      label: "baseline",
+      exe: PathBuf::from(exe),
+    });
   }
-  builds.push(Build { label: "current", exe: PathBuf::from(env!("CARGO_BIN_EXE_atrium")) });
+  builds.push(Build {
+    label: "current",
+    exe: PathBuf::from(env!("CARGO_BIN_EXE_atrium")),
+  });
 
   let corpus = if smoke { "verbs-smoke" } else { "verbs-full" };
   let fixture = prepare_fixture(&Path::new(env!("CARGO_TARGET_TMPDIR")).join(corpus), smoke);
@@ -411,7 +526,12 @@ fn main() -> ExitCode {
           } else {
             shared.call_to_end(case.verb, &case.args)
           };
-          assert!(succeeded(&result), "{} failed: {}", case.name, result["error"]);
+          assert!(
+            succeeded(&result),
+            "{} failed: {}",
+            case.name,
+            result["error"]
+          );
           if let Some(count) = case.matches {
             let actual = result["matches"].as_array().map(Vec::len);
             assert_eq!(actual, Some(count), "{} match count", case.name);
@@ -434,12 +554,16 @@ fn main() -> ExitCode {
   let mut report = Vec::new();
   for (name, by_build) in &samples {
     let current = median(&by_build["current"]);
-    let mut entry = json!({ "name": name, "medianMs": current, "samples": by_build["current"].len() });
+    let mut entry =
+      json!({ "name": name, "medianMs": current, "samples": by_build["current"].len() });
     let mut line = format!("{name:<26} current {current:>9.3} ms");
     if let Some(values) = by_build.get("baseline") {
       let baseline = median(values);
       entry["baselineMedianMs"] = json!(baseline);
-      line += &format!("   baseline {baseline:>9.3} ms   {:>6.2}x", baseline / current);
+      line += &format!(
+        "   baseline {baseline:>9.3} ms   {:>6.2}x",
+        baseline / current
+      );
     }
     report.push(entry);
     if !smoke {
@@ -451,7 +575,10 @@ fn main() -> ExitCode {
     fs::write(&path, format!("{body:#}\n")).expect("write report");
   }
   if !mismatches.is_empty() {
-    eprintln!("Results are not identical across samples or builds: {}", mismatches.join(", "));
+    eprintln!(
+      "Results are not identical across samples or builds: {}",
+      mismatches.join(", ")
+    );
     return ExitCode::FAILURE;
   }
   ExitCode::SUCCESS

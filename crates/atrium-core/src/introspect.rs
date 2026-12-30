@@ -68,7 +68,9 @@ impl IntrospectCache {
   }
 
   fn insert(&mut self, key: String, value: IntrospectToolResult) {
-    if let std::collections::hash_map::Entry::Occupied(mut existing) = self.entries.entry(key.clone()) {
+    if let std::collections::hash_map::Entry::Occupied(mut existing) =
+      self.entries.entry(key.clone())
+    {
       existing.insert(value);
       return;
     }
@@ -293,7 +295,9 @@ mod tests {
       assert_eq!(args, &["schema"]);
       ProbeRunOutcome {
         ok: true,
-        stdout: Some(OutputValue::Inline(r#"{"commands":["status"]}"#.to_string())),
+        stdout: Some(OutputValue::Inline(
+          r#"{"commands":["status"]}"#.to_string(),
+        )),
         stderr: Some(OutputValue::Inline(String::new())),
         error: None,
       }

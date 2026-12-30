@@ -32,9 +32,17 @@ pub fn configure_content_search_excludes(repository_excludes: Option<&[String]>)
   let mut out = Vec::new();
   match repository_excludes {
     Some(custom) => out.extend(custom.iter().cloned()),
-    None => out.extend(DEFAULT_REPOSITORY_SEARCH_EXCLUDES.iter().map(|s| (*s).to_string())),
+    None => out.extend(
+      DEFAULT_REPOSITORY_SEARCH_EXCLUDES
+        .iter()
+        .map(|s| (*s).to_string()),
+    ),
   }
-  out.extend(DEFAULT_GENERATED_SEARCH_EXCLUDES.iter().map(|s| (*s).to_string()));
+  out.extend(
+    DEFAULT_GENERATED_SEARCH_EXCLUDES
+      .iter()
+      .map(|s| (*s).to_string()),
+  );
   out
 }
 

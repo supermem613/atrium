@@ -41,8 +41,8 @@ pub fn lane_for_extension_like_query(query: &str) -> Option<SmartLane> {
         end += 1;
       }
       if end > start {
-        let is_boundary = end == bytes.len()
-          || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        let is_boundary =
+          end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
         if is_boundary {
           let ext = &query[start..end];
           if MARKDOWN_EXTS.contains(&ext) {
@@ -75,8 +75,14 @@ mod tests {
 
   #[test]
   fn detects_extension_like_query_lanes() {
-    assert_eq!(lane_for_extension_like_query("README.md"), Some(SmartLane::Markdown));
-    assert_eq!(lane_for_extension_like_query("search.ts"), Some(SmartLane::Code));
+    assert_eq!(
+      lane_for_extension_like_query("README.md"),
+      Some(SmartLane::Markdown)
+    );
+    assert_eq!(
+      lane_for_extension_like_query("search.ts"),
+      Some(SmartLane::Code)
+    );
     assert_eq!(lane_for_extension_like_query("needle"), None);
     assert_eq!(lane_for_extension_like_query("config.yaml"), None);
   }

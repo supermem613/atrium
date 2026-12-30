@@ -84,7 +84,9 @@ impl Narrower {
 
   pub(crate) fn rule_states(&self) -> Vec<RuleState> {
     let rules = self.rules.lock();
-    rules.map(|r| r.values().cloned().collect()).unwrap_or_default()
+    rules
+      .map(|r| r.values().cloned().collect())
+      .unwrap_or_default()
   }
 
   /// The skipped folders, relative to the root. Build folders come first, because a wrong decision
@@ -101,7 +103,11 @@ impl Narrower {
         !name.is_some_and(|name| excluded.contains(&name))
       })
       .map(|dir| {
-        let base = if dir.starts_with(&canonical) { &canonical } else { &self.root };
+        let base = if dir.starts_with(&canonical) {
+          &canonical
+        } else {
+          &self.root
+        };
         relative_display(base, dir)
       })
       .collect();
@@ -144,7 +150,10 @@ impl Narrower {
   /// Applies the rule files in Git's order: the nearest `.gitignore` first, then `info/exclude`,
   /// then the global file.
   fn matches_rules(&self, repo: &Path, path: &Path) -> bool {
-    let parents = path.ancestors().skip(1).take_while(|dir| dir.starts_with(repo));
+    let parents = path
+      .ancestors()
+      .skip(1)
+      .take_while(|dir| dir.starts_with(repo));
     let nested = parents.map(|dir| (dir, dir.join(".gitignore")));
     let outer = std::iter::once(git_exclude_file(repo))
       .chain(ignore::gitignore::gitconfig_excludes_path())
@@ -188,12 +197,18 @@ impl Narrower {
 
 /// True when every file that the glob can match has a code extension.
 pub fn glob_is_code_only(glob: &str) -> bool {
-  let is_code = |extension: &str| CODE_EXTS.iter().any(|code| extension.eq_ignore_ascii_case(code));
+  let is_code = |extension: &str| {
+    CODE_EXTS
+      .iter()
+      .any(|code| extension.eq_ignore_ascii_case(code))
+  };
   !glob.starts_with('!')
     && expand_braces(glob).is_some_and(|globs| {
       globs.iter().all(|glob| {
         let name = glob.rsplit('/').next().unwrap_or_default();
-        name.rsplit_once('.').is_some_and(|(_, extension)| is_code(extension))
+        name
+          .rsplit_once('.')
+          .is_some_and(|(_, extension)| is_code(extension))
       })
     })
 }
@@ -261,20 +276,52 @@ mod tests {
 
   #[test]
   fn only_globs_that_are_certain_to_match_code_count_as_code() {
-    for glob in ["**/*.rs", "*.{ts,tsx}", "src\\**\\*.test.ts", "{a/*.py,b/*.go}", "src/main.RS"] {
+    for glob in [
+      "**/*.rs",
+      "*.{ts,tsx}",
+      "src\\**\\*.test.ts",
+      "{a/*.py,b/*.go}",
+      "src/main.RS",
+    ] {
       assert!(glob_is_code_only(glob), "{glob}");
     }
-    for glob in ["*", "**/*.{ts,json}", "*.md", "!*.rs", "src/**", "*.[jt]s", "*.ts*", "Makefile", "*.rs}"] {
+    for glob in [
+      "*",
+      "**/*.{ts,json}",
+      "*.md",
+      "!*.rs",
+      "src/**",
+      "*.[jt]s",
+      "*.ts*",
+      "Makefile",
+      "*.rs}",
+    ] {
       assert!(!glob_is_code_only(glob), "{glob}");
     }
   }
 
   #[test]
   fn a_glob_that_can_name_a_generated_folder_is_recognized() {
-    for glob in ["dist/**", "**/{lib,dist}/*.js", "node_mod*/**", "**\\Target\\*", "a/.git/HEAD", "{node,bower}_modules/**", "dis{t,k}/*"] {
+    for glob in [
+      "dist/**",
+      "**/{lib,dist}/*.js",
+      "node_mod*/**",
+      "**\\Target\\*",
+      "a/.git/HEAD",
+      "{node,bower}_modules/**",
+      "dis{t,k}/*",
+    ] {
       assert!(names_generated_folder(glob), "{glob}");
     }
-    for glob in ["**/*", "**/*.ts", "src/**", ".github/**", ".gitignore", "**/builder/*.rs", "**/.*"] {
+    for glob in [
+      "**/*",
+      "**/*.ts",
+      "src/**",
+      ".github/**",
+      ".gitignore",
+      "**/builder/*.rs",
+      "**/.*",
+    ] {
       assert!(!names_generated_folder(glob), "{glob}");
     }
   }

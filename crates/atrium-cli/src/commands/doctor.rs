@@ -28,8 +28,9 @@ pub fn run_checks(version: &str) -> Vec<CheckResult> {
     CheckResult {
       name: "native-search-engine".to_string(),
       ok: true,
-      detail: "in-process Rust parallel search + SIMD cache compiled in; zero Node/addon dependency"
-        .to_string(),
+      detail:
+        "in-process Rust parallel search + SIMD cache compiled in; zero Node/addon dependency"
+          .to_string(),
       hint: None,
     },
     CheckResult {

@@ -142,10 +142,7 @@ impl ExecutionQueue {
           .unwrap_or_else(|e| e.into_inner());
         guard = next_guard;
       } else {
-        guard = self
-          .condvar
-          .wait(guard)
-          .unwrap_or_else(|e| e.into_inner());
+        guard = self.condvar.wait(guard).unwrap_or_else(|e| e.into_inner());
       }
     }
   }

@@ -12,9 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::artifacts::{
-  materialize_run_output, OutputValue, DEFAULT_INLINE_OUTPUT_LIMIT_BYTES,
-};
+use crate::artifacts::{materialize_run_output, OutputValue, DEFAULT_INLINE_OUTPUT_LIMIT_BYTES};
 use crate::queue::{
   default_execution_queue, ExecutionQueue, ExecutionQueueMetrics, ExecutionQueuePermit,
 };
@@ -837,8 +835,7 @@ fn resolve_on_path(tool: &str, path_env: &str) -> Option<String> {
   #[cfg(windows)]
   {
     let has_ext = Path::new(tool).extension().is_some();
-    let pathext_raw =
-      env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+    let pathext_raw = env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
     let mut exts: Vec<String> = pathext_raw
       .split(';')
       .map(|s| s.trim().to_ascii_lowercase())
@@ -937,7 +934,10 @@ fn read_node_cmd_shim_script(cmd_path: &str) -> Option<String> {
         if let Some(idx) = rhs_lower.find("%~dp0\\") {
           let rel = &rhs[idx + 6..];
           let var_token = format!("\"%{var_name}%\"");
-          if content.to_ascii_lowercase().contains(&var_token.to_ascii_lowercase()) {
+          if content
+            .to_ascii_lowercase()
+            .contains(&var_token.to_ascii_lowercase())
+          {
             return Some(parent.join(rel).to_string_lossy().into_owned());
           }
         }
@@ -1202,15 +1202,7 @@ fn cancelled_result(
     ok: false,
     tool: input.tool.clone(),
     timing_ms,
-    metrics: build_run_metrics(
-      input,
-      args,
-      stdin,
-      &attempt,
-      timing_ms,
-      queue_metrics,
-      true,
-    ),
+    metrics: build_run_metrics(input, args, stdin, &attempt, timing_ms, queue_metrics, true),
     stdout: None,
     stderr: None,
     error: Some(RunError {
@@ -1239,7 +1231,9 @@ fn build_run_metrics(
     let resolved = if Path::new(c).is_absolute() {
       PathBuf::from(c)
     } else {
-      env::current_dir().map(|d| d.join(c)).unwrap_or_else(|_| PathBuf::from(c))
+      env::current_dir()
+        .map(|d| d.join(c))
+        .unwrap_or_else(|_| PathBuf::from(c))
     };
     short_hash(&resolved.to_string_lossy())
   });
@@ -1426,7 +1420,9 @@ mod tests {
 
     running.cancel();
     // The run can only finish after ping, the grandchild, closes the inherited stdout pipe.
-    let result = running.try_result().expect("cancel must end the whole process tree");
+    let result = running
+      .try_result()
+      .expect("cancel must end the whole process tree");
     assert_eq!(result.metrics.cancelled, Some(true));
     let _ = fs::remove_dir_all(&dir);
   }

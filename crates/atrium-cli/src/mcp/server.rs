@@ -15,12 +15,8 @@ use crate::mcp::surfaces::{
   dispatch_tool_call, list_tool_definitions, resolve_surface_selection, SurfaceRuntime,
 };
 
-const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
-  "2025-11-25",
-  "2025-06-18",
-  "2025-03-26",
-  "2024-11-05",
-];
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
+  &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
 const ROOTS_REQUEST_TIMEOUT_MS: u64 = 500;
 
@@ -67,8 +63,8 @@ struct ServerState {
 
 impl ServerState {
   fn send_json(&self, msg: &Value) -> io::Result<()> {
-    let mut serialized = serde_json::to_string(msg)
-      .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let mut serialized =
+      serde_json::to_string(msg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     serialized.push('\n');
     let mut guard = self
       .writer
@@ -204,9 +200,7 @@ pub fn run_stdio_server(config: McpServerConfig) -> Result<(), String> {
     match read_next_frame(&mut reader, max_frame_bytes) {
       Ok(FrameEvent::Eof) => break,
       Ok(FrameEvent::Oversized { request_id, bytes }) => {
-        eprintln!(
-          "atrium-mcp: dropped oversized frame ({bytes} bytes > {max_frame_bytes} limit)"
-        );
+        eprintln!("atrium-mcp: dropped oversized frame ({bytes} bytes > {max_frame_bytes} limit)");
         if let Some(id) = request_id {
           let _ = state.send_json(&frame_too_large_response(id));
         }
@@ -303,7 +297,10 @@ fn handle_incoming_message(state: &Arc<ServerState>, msg: Value) {
     }
     "notifications/roots/list_changed" => {
       state.roots.dirty.store(true, Ordering::Release);
-      state.roots.refresh_generation.fetch_add(1, Ordering::AcqRel);
+      state
+        .roots
+        .refresh_generation
+        .fetch_add(1, Ordering::AcqRel);
       if state.roots.supports_roots.load(Ordering::Acquire) {
         let state_bg = Arc::clone(state);
         thread::spawn(move || {
@@ -339,10 +336,7 @@ fn handle_incoming_message(state: &Arc<ServerState>, msg: Value) {
       };
       let state_bg = Arc::clone(state);
       thread::spawn(move || {
-        let tool_name = params
-          .get("name")
-          .and_then(|n| n.as_str())
-          .unwrap_or("");
+        let tool_name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
         let tool_args = params
           .get("arguments")
           .cloned()
@@ -354,21 +348,22 @@ fn handle_incoming_message(state: &Arc<ServerState>, msg: Value) {
           None
         };
 
-        let response = match dispatch_tool_call(&state_bg.runtime, tool_name, &tool_args, default_cwd) {
-          Ok(output) => json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": output.to_mcp_result()
-          }),
-          Err(err_msg) => json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "error": {
-              "code": -32602,
-              "message": err_msg
-            }
-          }),
-        };
+        let response =
+          match dispatch_tool_call(&state_bg.runtime, tool_name, &tool_args, default_cwd) {
+            Ok(output) => json!({
+              "jsonrpc": "2.0",
+              "id": req_id,
+              "result": output.to_mcp_result()
+            }),
+            Err(err_msg) => json!({
+              "jsonrpc": "2.0",
+              "id": req_id,
+              "error": {
+                "code": -32602,
+                "message": err_msg
+              }
+            }),
+          };
         let _ = state_bg.send_json(&response);
       });
     }

@@ -10,9 +10,7 @@ use atrium_core::background::{
 };
 use atrium_core::introspect::introspect_tool;
 use atrium_core::queue::{ExecutionQueue, DEFAULT_MAX_CONCURRENT_EXECUTIONS};
-use atrium_core::read::{
-  read_text_file_slice, ReadTextFileSliceInput, ReadTextFileSliceOptions,
-};
+use atrium_core::read::{read_text_file_slice, ReadTextFileSliceInput, ReadTextFileSliceOptions};
 use atrium_core::runner::{ExecutionQueueOption, RunExecutableInput, StartExecutableRunOptions};
 use atrium_core::search::{
   configure_content_search_excludes, glob_is_code_only, search_content_cached, search_files_cached,
@@ -774,7 +772,10 @@ const MAX_NAMED_SKIPPED_FOLDERS: usize = 5;
 fn name_folders(folders: &[String]) -> String {
   let mut names = folders[..folders.len().min(MAX_NAMED_SKIPPED_FOLDERS)].join(", ");
   if folders.len() > MAX_NAMED_SKIPPED_FOLDERS {
-    names.push_str(&format!(" and {} more", folders.len() - MAX_NAMED_SKIPPED_FOLDERS));
+    names.push_str(&format!(
+      " and {} more",
+      folders.len() - MAX_NAMED_SKIPPED_FOLDERS
+    ));
   }
   names
 }
@@ -796,20 +797,31 @@ fn search_narrowed<T>(
   }
   // Almost every root has repository metadata. A notice on each call would hide the useful ones.
   let is_metadata = |dir: &str| matches!(dir.rsplit('/').next(), Some(".git" | ".sd"));
-  let notable: Vec<String> = skipped.iter().filter(|dir| !is_metadata(dir)).cloned().collect();
+  let notable: Vec<String> = skipped
+    .iter()
+    .filter(|dir| !is_metadata(dir))
+    .cloned()
+    .collect();
   if is_empty(&outcome) && can_retry(&outcome) {
     let elapsed = start.elapsed().as_millis() as u64;
     // A timeout of 0 means "stop at once", so keep at least 1 ms.
     let remaining = DEFAULT_SEARCH_TIMEOUT_MS.saturating_sub(elapsed).max(1);
     let full = search(None, remaining)?;
     let warning = (!is_empty(&full)).then(|| {
-      let names = name_folders(if notable.is_empty() { &skipped } else { &notable });
+      let names = name_folders(if notable.is_empty() {
+        &skipped
+      } else {
+        &notable
+      });
       format!("nothing matched outside generated folders ({names}), so Atrium searched them too")
     });
     return Ok((full, warning));
   }
   let notice = (!notable.is_empty()).then(|| {
-    format!("skipped generated folders: {}. Set all true to include them.", name_folders(&notable))
+    format!(
+      "skipped generated folders: {}. Set all true to include them.",
+      name_folders(&notable)
+    )
   });
   Ok((outcome, notice))
 }
@@ -963,7 +975,9 @@ fn handle_content_search(
       Ok((outcome, skip_warning)) => {
         let mut warnings = Vec::from_iter(skip_warning);
         if outcome.timed_out {
-          warnings.push(format!("search stopped after {DEFAULT_SEARCH_TIMEOUT_MS} ms"));
+          warnings.push(format!(
+            "search stopped after {DEFAULT_SEARCH_TIMEOUT_MS} ms"
+          ));
         }
         if outcome.truncated {
           warnings.push("search output was truncated".to_string());
@@ -1026,7 +1040,13 @@ fn handle_find_files(runtime: &SurfaceRuntime, args: &Value) -> Result<ToolCallO
     let norm_excludes = exclude.clone().map(|list| {
       list
         .into_iter()
-        .map(|ex| if ex.starts_with('!') { ex } else { format!("!{ex}") })
+        .map(|ex| {
+          if ex.starts_with('!') {
+            ex
+          } else {
+            format!("!{ex}")
+          }
+        })
         .collect::<Vec<_>>()
     });
 
@@ -1062,7 +1082,9 @@ fn handle_find_files(runtime: &SurfaceRuntime, args: &Value) -> Result<ToolCallO
       Ok((outcome, skip_warning)) => {
         let mut warnings = Vec::from_iter(skip_warning);
         if outcome.timed_out {
-          warnings.push(format!("search stopped after {DEFAULT_SEARCH_TIMEOUT_MS} ms"));
+          warnings.push(format!(
+            "search stopped after {DEFAULT_SEARCH_TIMEOUT_MS} ms"
+          ));
         }
         if outcome.truncated {
           warnings.push("search output was truncated".to_string());

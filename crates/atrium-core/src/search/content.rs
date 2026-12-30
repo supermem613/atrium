@@ -416,7 +416,10 @@ fn build_searcher() -> Searcher {
     .build()
 }
 
-fn configure_types(builder: &mut WalkBuilder, options: &ContentSearchOptions) -> Result<(), String> {
+fn configure_types(
+  builder: &mut WalkBuilder,
+  options: &ContentSearchOptions,
+) -> Result<(), String> {
   let has_select = options.type_select.as_ref().is_some_and(|v| !v.is_empty());
   let has_negate = options.type_negate.as_ref().is_some_and(|v| !v.is_empty());
   if !has_select && !has_negate {

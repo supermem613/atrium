@@ -29,7 +29,11 @@ pub fn build_mcp_config(
   let tools: Vec<String> = if resolved.is_default {
     vec!["*".to_string()]
   } else {
-    resolved.tool_names.iter().map(|s| (*s).to_string()).collect()
+    resolved
+      .tool_names
+      .iter()
+      .map(|s| (*s).to_string())
+      .collect()
   };
 
   Ok(json!({
@@ -80,7 +84,9 @@ pub fn run_mcp_config(args: &[String]) -> Result<(), String> {
         i += 1;
       }
       "-h" | "--help" => {
-        println!("Usage: atrium mcp-config [--surface <names>] [--search-repository-exclude <pattern>]");
+        println!(
+          "Usage: atrium mcp-config [--surface <names>] [--search-repository-exclude <pattern>]"
+        );
         return Ok(());
       }
       other => return Err(format!("unknown option for mcp-config: {other}")),
@@ -129,7 +135,13 @@ mod tests {
     );
     assert_eq!(
       cfg["mcpServers"]["atrium"]["tools"],
-      json!(["schema", "run", "operation-wait", "operation-cancel", "read"])
+      json!([
+        "schema",
+        "run",
+        "operation-wait",
+        "operation-cancel",
+        "read"
+      ])
     );
   }
 }

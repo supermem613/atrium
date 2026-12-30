@@ -171,7 +171,13 @@ pub fn run_update(args: &[String]) -> Result<i32, String> {
 
     let install_res = exec_checked(
       "cargo",
-      &["install", "--path", "crates/atrium-cli", "--locked", "--force"],
+      &[
+        "install",
+        "--path",
+        "crates/atrium-cli",
+        "--locked",
+        "--force",
+      ],
       &repo_root,
     );
 
@@ -256,10 +262,7 @@ mod tests {
   #[cfg(windows)]
   #[test]
   fn restore_windows_exe_moves_backup_back_when_current_missing() {
-    let dir = std::env::temp_dir().join(format!(
-      "atrium-update-slot-test-{}",
-      std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("atrium-update-slot-test-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create temp dir");
     let current = dir.join("atrium.exe");
@@ -278,4 +281,3 @@ mod tests {
     let _ = fs::remove_dir_all(&dir);
   }
 }
-

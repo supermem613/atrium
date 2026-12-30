@@ -26,7 +26,12 @@ pub fn detect_repo_root() -> Result<PathBuf, String> {
 fn walk_up_for_plugin(start: &Path) -> Option<PathBuf> {
   let mut cursor = Some(start);
   while let Some(dir) = cursor {
-    if dir.join(".github").join("plugin").join("plugin.json").is_file() {
+    if dir
+      .join(".github")
+      .join("plugin")
+      .join("plugin.json")
+      .is_file()
+    {
       return Some(dir.to_path_buf());
     }
     cursor = dir.parent();

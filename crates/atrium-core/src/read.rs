@@ -126,10 +126,12 @@ impl ReadCache {
   }
 
   fn get_bytes(&self, key: &str) -> Option<CachedSliceLookup> {
-    self
-      .entries
-      .get(key)
-      .map(|entry| (Arc::clone(&entry.bytes), entry.line_ends.as_ref().map(Arc::clone)))
+    self.entries.get(key).map(|entry| {
+      (
+        Arc::clone(&entry.bytes),
+        entry.line_ends.as_ref().map(Arc::clone),
+      )
+    })
   }
 
   fn insert(&mut self, key: String, bytes: Arc<Vec<u8>>, line_ends: Option<Arc<Vec<usize>>>) {
@@ -155,7 +157,9 @@ impl ReadCache {
 
     self.total_bytes += size;
     self.order.push_back(key.clone());
-    self.entries.insert(key, CachedFileEntry { bytes, line_ends });
+    self
+      .entries
+      .insert(key, CachedFileEntry { bytes, line_ends });
   }
 }
 
@@ -306,26 +310,28 @@ pub fn read_text_file_slice(
       None
     };
 
-    return Ok(ReadTextFileSliceResult::Success(Box::new(ReadTextFileSliceSuccess {
-      ok: true,
-      path: input.path.clone(),
-      timing_ms: total_ms,
-      range: [safe_start, served_end],
-      meta: ReadMeta {
-        total_lines: 0,
-        bytes: total_bytes,
-        total_bytes: Some(total_bytes),
-        cache: ReadCacheMeta {
-          hit: false,
-          reason: "miss".to_string(),
+    return Ok(ReadTextFileSliceResult::Success(Box::new(
+      ReadTextFileSliceSuccess {
+        ok: true,
+        path: input.path.clone(),
+        timing_ms: total_ms,
+        range: [safe_start, served_end],
+        meta: ReadMeta {
+          total_lines: 0,
+          bytes: total_bytes,
+          total_bytes: Some(total_bytes),
+          cache: ReadCacheMeta {
+            hit: false,
+            reason: "miss".to_string(),
+          },
         },
+        content: OutputValue::Inline(content_text),
+        byte_range: Some([safe_start, served_end]),
+        snapshot: Some(snapshot),
+        next_read,
+        perf: None,
       },
-      content: OutputValue::Inline(content_text),
-      byte_range: Some([safe_start, served_end]),
-      snapshot: Some(snapshot),
-      next_read,
-      perf: None,
-    })));
+    )));
   }
 
   let (bytes_arc, line_ends_arc, read_ms, cache_meta) =
@@ -374,7 +380,9 @@ pub fn read_text_file_slice(
   let slice_bytes = slice_line_bytes(&bytes_arc, &line_ends_arc, served_start, served_end);
   let content_utf8 = match std::str::from_utf8(slice_bytes) {
     Ok(s) => s.as_bytes().to_vec(),
-    Err(_) => String::from_utf8_lossy(slice_bytes).into_owned().into_bytes(),
+    Err(_) => String::from_utf8_lossy(slice_bytes)
+      .into_owned()
+      .into_bytes(),
   };
   let content_len = content_utf8.len();
   let slice_ms = round_timing_ms(slice_start.elapsed().as_secs_f64() * 1000.0);
@@ -416,23 +424,25 @@ pub fn read_text_file_slice(
     None
   };
 
-  Ok(ReadTextFileSliceResult::Success(Box::new(ReadTextFileSliceSuccess {
-    ok: true,
-    path: input.path.clone(),
-    timing_ms: total_ms,
-    range: [served_start, served_end],
-    meta: ReadMeta {
-      total_lines,
-      bytes: bytes_arc.len(),
-      total_bytes: None,
-      cache: cache_meta,
+  Ok(ReadTextFileSliceResult::Success(Box::new(
+    ReadTextFileSliceSuccess {
+      ok: true,
+      path: input.path.clone(),
+      timing_ms: total_ms,
+      range: [served_start, served_end],
+      meta: ReadMeta {
+        total_lines,
+        bytes: bytes_arc.len(),
+        total_bytes: None,
+        cache: cache_meta,
+      },
+      content,
+      byte_range: None,
+      snapshot: None,
+      next_read,
+      perf,
     },
-    content,
-    byte_range: None,
-    snapshot: None,
-    next_read,
-    perf,
-  })))
+  )))
 }
 
 enum LoadedBytes {
@@ -599,9 +609,7 @@ fn compute_utf8_byte_window_end(bytes: &[u8], safe_start: usize, requested_count
     return safe_start;
   }
 
-  let initial_end = safe_start
-    .saturating_add(requested_count)
-    .min(total_bytes);
+  let initial_end = safe_start.saturating_add(requested_count).min(total_bytes);
 
   let mut served_end = initial_end;
   if served_end > safe_start {
@@ -622,7 +630,9 @@ fn compute_utf8_byte_window_end(bytes: &[u8], safe_start: usize, requested_count
       }
       Err(_) => {
         let mut shrink_end = served_end;
-        while shrink_end > safe_start + 1 && std::str::from_utf8(&bytes[safe_start..shrink_end]).is_err() {
+        while shrink_end > safe_start + 1
+          && std::str::from_utf8(&bytes[safe_start..shrink_end]).is_err()
+        {
           shrink_end -= 1;
         }
         if std::str::from_utf8(&bytes[safe_start..shrink_end]).is_ok() {
@@ -659,7 +669,12 @@ pub fn create_cache_key(path: &str, metadata: &Metadata) -> String {
     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
     .map(|d| d.as_nanos())
     .unwrap_or(0);
-  format!("{}:{}:{}", resolved.to_string_lossy(), metadata.len(), mtime_nanos)
+  format!(
+    "{}:{}:{}",
+    resolved.to_string_lossy(),
+    metadata.len(),
+    mtime_nanos
+  )
 }
 
 fn resolve_lexical(path: &Path) -> PathBuf {
@@ -743,7 +758,10 @@ mod tests {
     };
     assert_eq!(first.range, [2, 3]);
     assert_eq!(first.meta.total_lines, 5);
-    assert_eq!(first.content, OutputValue::Inline("two\nthree\n".to_string()));
+    assert_eq!(
+      first.content,
+      OutputValue::Inline("two\nthree\n".to_string())
+    );
     assert!(!first.meta.cache.hit);
     assert!(first.perf.is_some());
 
@@ -762,7 +780,10 @@ mod tests {
       panic!("expected success");
     };
     assert_eq!(second.range, [4, 5]);
-    assert_eq!(second.content, OutputValue::Inline("four\nfive".to_string()));
+    assert_eq!(
+      second.content,
+      OutputValue::Inline("four\nfive".to_string())
+    );
     assert!(second.meta.cache.hit);
     assert_eq!(second.meta.cache.reason, "same-file");
 

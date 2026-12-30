@@ -269,10 +269,7 @@ pub fn configure_ignore(builder: &mut WalkBuilder, all: bool) {
 /// Returns a POSIX-slash path relative to `base`.
 #[inline]
 pub fn relative_display(base: &Path, path: &Path) -> String {
-  let raw = path
-    .strip_prefix(base)
-    .unwrap_or(path)
-    .to_string_lossy();
+  let raw = path.strip_prefix(base).unwrap_or(path).to_string_lossy();
   if cfg!(windows) && raw.contains('\\') {
     raw.replace('\\', "/")
   } else {
