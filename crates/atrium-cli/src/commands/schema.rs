@@ -84,7 +84,7 @@ pub fn command_specs() -> Vec<Value> {
     }),
     json!({
       "path": ["mcp-run"],
-      "summary": "Investigate an MCP run call locally; rerun through the Atrium CLI with --perf for a CLI-only detailed trace.",
+      "summary": "Run a tool locally. Use -- after the tool name to forward all following arguments unchanged.",
       "effect": "local",
       "input": {
         "positionals": ["tool", "args"],
@@ -92,12 +92,12 @@ pub fn command_specs() -> Vec<Value> {
           { "name": "--cwd", "type": "string", "summary": "Working directory for the command." },
           { "name": "--stdin", "type": "string", "summary": "stdin content to pass to the command." },
           { "name": "--stdin-file", "type": "string", "summary": "Read stdin content from a UTF-8 file." },
-          { "name": "--request-timeout-ms", "type": "number", "summary": "MCP client request timeout in milliseconds. Debug command only." },
+          { "name": "--request-timeout-ms", "type": "number", "summary": "Accepted for compatibility. Does not change the in-process request budget." },
           { "name": "--perf", "type": "boolean", "summary": PERF_DESC }
         ]
       },
       "output": { "documented": true, "schema": "AtriumMcpRunResult" },
-      "examples": ["mcp-run node --version", "mcp-run node --version --perf"]
+      "examples": ["mcp-run node --version", "mcp-run node --perf -- --version"]
     }),
     json!({
       "path": ["mcp-operation-wait"],

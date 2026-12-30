@@ -613,6 +613,31 @@ fn mcp_framing_recovers_after_malformed_json_line() {
 }
 
 #[test]
+fn mcp_run_forwards_every_argument_after_the_separator_verbatim() {
+  let output = Command::new(env!("CARGO_BIN_EXE_atrium"))
+    .args([
+      "mcp-run",
+      "node",
+      "--",
+      "-e",
+      "console.log(JSON.stringify(process.argv.slice(1)))",
+      "--",
+      "--perf",
+      "--cwd",
+      ".",
+      "two words",
+    ])
+    .output()
+    .unwrap();
+  let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+  assert_eq!(
+    result["stdout"].as_str().map(str::trim),
+    Some(r#"["--perf","--cwd",".","two words"]"#),
+    "{result}"
+  );
+}
+
+#[test]
 fn cli_subcommands_return_v3_contract() {
   let bin = env!("CARGO_BIN_EXE_atrium");
   let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -73,10 +73,15 @@ pub fn run_mcp_run(args: &[String]) -> Result<(), String> {
   while i < args.len() {
     let arg = &args[i];
     if tool.is_none() && (arg == "-h" || arg == "--help") {
-      println!("Usage: atrium mcp-run <tool> [args...] [--cwd <path>] [--stdin <text>] [--stdin-file <path>] [--perf]");
+      println!("Usage: atrium mcp-run <tool> [--cwd <path>] [--stdin <text>] [--stdin-file <path>] [--perf] [--] [args...]");
+      println!("Use -- to pass all following arguments to the tool unchanged.");
       return Ok(());
     }
     match arg.as_str() {
+      "--" if tool.is_some() => {
+        tool_args.extend_from_slice(&args[i + 1..]);
+        break;
+      }
       "--perf" => {
         perf = true;
         i += 1;
